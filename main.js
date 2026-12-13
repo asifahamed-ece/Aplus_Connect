@@ -7,6 +7,7 @@ if (process.platform === 'linux' && !process.env.CHROME_DESKTOP) {
 }
 const path = require('path');
 const fs = require('fs');
+const { execFile } = require('child_process');
 
 // One A+ Connect at a time: a second launch focuses the window that is already
 // open instead of starting a rival tray icon, port binding and poll loop.
