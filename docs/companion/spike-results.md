@@ -118,7 +118,8 @@ That is the whole trade: the ADB path is smoother; the companion path is safer.
 
 ## Where the probe lives now
 
-The spike is its own Gradle module (`companion-android/spike/`) with its own application
-id (`com.aplusconnect.companion.spike`), so the shipping APK cannot contain it. The
-probe only ever fills an **empty** clipboard — it will not overwrite what the user just
-copied — and its service clears its callbacks when it is destroyed.
+The probe was archived (commit 22bc3f9) to `docs/archive/spike-probe/`; it is
+no longer a Gradle module in `companion-android/`, so the shipping APK cannot
+contain it. The probe only ever fills an **empty** clipboard - it will not
+overwrite what the user just copied - and its service clears its callbacks
+when it is destroyed.

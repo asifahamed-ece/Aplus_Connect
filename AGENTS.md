@@ -18,7 +18,7 @@ paths are independent and can both be live at once.
   the phone clipboard; `dbus-next` talks to the notification daemon; `qrcode`
   renders pairing codes. `npm install` is therefore required; `npm start` runs
   `scripts/ensure-deps.js` first and fails with a clear message if modules are
-  missing. That check covers five modules and **does not check `qrcode`** — if
+  missing. That check covers all six dependencies, including `qrcode` — if
   QR pairing throws `MODULE_NOT_FOUND`, run `npm install`.
 - Everything else still drives **system binaries** through `child_process`.
   Required on `PATH`: `electron`, `adb` (android-tools), `scrcpy` (5.x, its
@@ -34,9 +34,12 @@ paths are independent and can both be live at once.
 - Run the app: `npm start` (identical to `npm run dev`; both are
   `electron . --disable-vulkan`). Requires an X11/Wayland session — it opens a
   GUI window, so it will not run headless in CI.
-- There is **no test runner, linter, typechecker, formatter, or CI workflow** in
-  this repo. Do not claim a verification command passes; the only available
-  check is launching the app.
+- There is **no linter, typechecker, formatter, or unit-test framework** in
+  this repo. `npm test` runs the `scripts/check-*.js` and
+  `scripts/protocol-check.js` node checks, and `.github/workflows/ci.yml`
+  runs `node --check` over the JS files plus `npm test` and the Android
+  unit tests on every pull request. Do not claim a verification command
+  passes; the only check that exercises the running app is launching it.
 - `setup-usb.sh` — one-time, interactive; enables wireless ADB over USB.
 - `test-fixes.sh` / `verify-fixes.sh` — interactive, manual, device-specific
   smoke scripts (they hardcode one serial, see below). They are not a test suite.
@@ -118,11 +121,11 @@ Keep this convention — the renderer only ever talks through `window.api`
 ## Docs that do not match the code
 
 The historical documents in `docs/archive/` (`development-plan.md`,
-`implementation-roadmap.md`, `project-documentation.md`,
-`protocol-specifications.md`, and `WEEKEND-SPRINT-SUMMARY.md`) describe an
+`implementation-roadmap.md`, `project-documentation.md`, and
+`WEEKEND-SPRINT-SUMMARY.md`) describe an
 early aspirational design — a Rust transport, a Qt6/Kirigami UI, a D-Bus
 service. **None of it is in this codebase**, and each file carries a banner
-saying so.
+saying so. (`docs/archive/README.md` lists what is actually there.)
 
 For the current truth use `README.md` and
 `docs/companion/companion-status.md`. Do not implement against the historical

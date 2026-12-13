@@ -3,6 +3,11 @@
 Snapshot taken 14 Nov 2026, 23:05 IST, from the working tree of
 `github.com/asifahamed-ece/Aplus_Connect`.
 
+> **Note.** This records a mid-development snapshot. The 4.x work described
+> below has since been committed to `main` and the tree is past it (see
+> `docs/companion/companion-status.md` for the current state). Kept as the
+> historical record of the step-4 chain.
+
 ## Applied and present in this tree
 
 | Step | Scope | Where |
@@ -12,10 +17,11 @@ Snapshot taken 14 Nov 2026, 23:05 IST, from the working tree of
 | 3 | Desktop component layer | committed (`353bd15`) |
 | 3.1 | Desktop tweaks: Clipboard cleanup, destination moved to Settings, real PC name, Settings controls | committed (`353bd15`) |
 | 3.2 | Desktop avatar upload | committed (`353bd15`) |
-| 4 | Android component layer: tokens, `AplusTheme`, components, 4-tab glass bar, screens | applied, uncommitted |
-| 4.1 | Floating glass bar, glass switches and slider, live data link | applied, uncommitted |
-| 4.2.1 | `LinkSchedule` frame-clock packets, live animator-scale watching | applied, uncommitted |
-| 4.2.2 | Desktop glass + History tab + QR toggle; Android History rebuilt from source | applied, uncommitted — see `STEP4.2.2.md` |
+| 4 | Android component layer: tokens, `AplusTheme`, components, 4-tab glass bar, screens | committed (`16bf699`) |
+| 4.1 | Floating glass bar, glass switches and slider, live data link | committed (`16bf699`) |
+| 4.2 | File History screen (Android) | committed (`16bf699`) |
+| 4.2.1 | `LinkSchedule` frame-clock packets, live animator-scale watching | committed (`16bf699`) |
+| 4.2.2 | Desktop glass + History tab + QR toggle; Android History rebuilt from source | committed — see `STEP4.2.2.md` |
 
 `docs/design/README.md` indexes the documents and records the corrections to the
 audit.
@@ -48,17 +54,11 @@ What the shipped APK does, for whoever rebuilds it:
   so the list survives restarts.
 - `ui/components/Segment` is the two-option segmented control used by the toggle.
 
-## Consequences right now
+## Consequences now
 
-- **The phone runs step 4.2 + 4.2.1.** Installed APK:
-  `aplus-connect-step4.2.1-debug.apk`, package `com.aplusconnect.companion`,
-  versionName `0.1.0`.
-- **This tree is step 4 + 4.1 + 4.2.1.** It compiles and passes **142 unit
-  tests** (137 from step 4.1 + 5 new `LinkScheduleTest`).
-- STEP4.2.1.md claims **152** tests. The missing 10 belong to step 4.2. That gap
-  is the measurement of what is absent.
-- **Building this tree and installing it removes the History screen.** Do not
-  install a local build until step 4.2 is recovered or rewritten.
+- **The phone runs step 4.2 + 4.2.1 + 4.2.2.** The History screen is in source
+  and installed; the tree is past the step-4 chain (148 Android unit tests at
+  the 1.1.5 release). The measurement-of-absence framing below is historical.
 
 ## How to verify the tree
 
@@ -72,7 +72,5 @@ JDK 27.
 
 ## Next
 
-Either recover `step4.2-android.patch`, or have the History screen rewritten
-against this tree — `FileHistory`, `SharedFileEntry`, `Segment`, `HistoryScreen`,
-and the History button on the Files header — so that source and the installed
-APK agree again. Only then commit, so the repo does not record a half-chain.
+The step-4 chain is committed; nothing further is needed here. The current
+work is tracked in `docs/companion/companion-status.md`.

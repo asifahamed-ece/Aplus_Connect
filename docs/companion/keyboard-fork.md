@@ -17,7 +17,7 @@ Two consequences follow, and they decide this document:
 2. Therefore the keyboard the user types on, every day, is the one that must
    carry the privilege. A hand-written keyboard is not good enough for that
    (we built one on 2026-11-12 and retired it the same day; it is in
-   `companion-android/dump/ime-prototype/`).
+   `docs/archive/dump-ime-prototype/`).
 
 So: patch a keyboard that is already good, instead of writing one.
 
