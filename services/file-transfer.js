@@ -422,12 +422,6 @@ class FileTransferService extends EventEmitter {
         this.emit('transfer-failed', { id: transferId, error: err.message });
         reject(err);
       });
-
-      proc.on('error', (err) => {
-        this.activeTransfers.delete(transferId);
-        this.emit('transfer-failed', { id: transferId, error: err.message });
-        reject(err);
-      });
     });
   }
 }
