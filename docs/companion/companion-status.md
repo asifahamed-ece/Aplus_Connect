@@ -1,6 +1,6 @@
 A+ CONNECT — COMPANION STATUS
 Reno 14 (CPH2737, ColorOS, Android 16) · Linux desktop
-Written 2026-11-12 · 51 commits on feature/companion-services
+Current as of the 1.1.5 release
 
 ====================================================================
 WHAT THIS IS
@@ -12,7 +12,7 @@ listening port, so nothing on the network can reach it.
 
 Two separate apps are involved:
   * com.aplusconnect.companion        - the companion app (MIT)
-  * com.aplusconnect.keyboard.debug   - the patched keyboard (GPL-3)
+  * com.aplusconnect.keyboard         - the patched keyboard (GPL-3)
 
 They are separate on purpose: the keyboard is a fork of HeliBoard and
 is GPL-3, so it cannot be linked into the MIT-licensed app.
@@ -200,11 +200,19 @@ PHONE - companion-android/app/src/main/kotlin/com/aplusconnect/companion/
   data/CompanionSettings.kt     settings, pairing, history
   qr/QrScannerView.kt           the pairing scanner
   MainActivity.kt               the activity, the tabs, the dialogs
-  ui/interconnect.kt            the Interconnect tab
-  ui/send.kt                    the Send File tab
-  ui/settings.kt                the Settings tab
-  ui/theme.kt                   the palette, the schemes, the theme colours
-  ui/Shared.kt                  the field styling both dialogs use
+  ui/ConnectScreen.kt           the Connect tab
+  ui/FilesScreen.kt             the Files tab
+  ui/ClipboardScreen.kt         the Clipboard tab
+  ui/SettingsScreen.kt          the Settings tab
+  ui/HistoryScreen.kt           the transfer history
+  ui/ScannerOverlay.kt          the pairing QR scanner overlay
+  ui/ConnectionPhase.kt         the connection-state phases
+  ui/DataLink.kt                the per-device data link state
+  ui/Dialogs.kt                 shared dialog definitions
+  ui/Models.kt                  UI-facing model types
+  ui/components/                reusable composables (cards, rows, chips)
+  ui/theme/Tokens.kt            the palette, the schemes, the theme colours
+  ui/theme/AplusTheme.kt        the Material theme wrapper
 
 KEYBOARD FORK - keyboard/patch-heliboard.py
   Patches HeliBoard v4.2: new application id, one hook in
@@ -234,9 +242,17 @@ DESKTOP - services/ and scripts/
   scripts/check-mpris.js         the MPRIS mapping
   scripts/check-companion-media.js       media routing and commands
   scripts/check-companion-notifications.js  notification routing
+  scripts/check-companion-files.js       companion file-transfer routing
+  scripts/check-companion-info.js        the telemetry the phone reports
+  scripts/check-companion-sessions.js    per-device session routing
+  scripts/check-mpris-state-flow.js      MPRIS publish/withdraw/queue flow
+  scripts/check-preview-cache.js         the preview cache, keyed by hash
+  scripts/check-file-history.js          transfer-history persistence
+  scripts/check-desktop-notify.js        the D-Bus notification drawer
+  scripts/check-desktop-send-menu.js     the desktop send-menu entries
   scripts/ensure-deps.js         fails fast if npm install was skipped
 
-TESTS - 114 Android unit tests, plus nine desktop node checks.
+TESTS - 148 Android unit tests, plus sixteen desktop node checks.
   The guard tests matter as much as the feature tests:
    NoAccessibilityServiceTest  no accessibility service, ever
    NoMainThreadSendTest        no socket write on the main thread
@@ -252,13 +268,6 @@ UPCOMING - NOT YET BUILT
 ====================================================================
 Task 12  The checklist for running with Developer options OFF and the
          cable unplugged - the real proof of this whole design.
-
-The kill switch (asked for, not built yet): a master switch on both
-devices. Off means dormant - the PC stops listening, the phone stops
-dialling, nothing is forwarded, no mirroring - and the choice survives
-a restart. Turning the PC back on has to let the phone find it on its
-own, so the phone needs a slow retry for "the computer went dormant"
-that is distinct from the existing "the user hung up, do not redial".
 
 Also deliberately NOT planned:
   * Remote control through an accessibility service. It would break
@@ -287,9 +296,10 @@ consent dialog.
    the art was thrown away seconds after arriving and the phone would not
    resend it for a while. Now the phone says "this track has no cover"
    explicitly, and the desktop clears artwork only when told to.
-   The player also carries the app's package now, which is the first step
-   of one MPRIS player per app (the design is in
-   docs/superpowers/specs/2026-11-14-per-app-media-design.md).
+   The player carries the app's package in its metadata, which is the
+   first step of one MPRIS player per app. The desktop still publishes a
+   single player at a fixed bus name (services/mpris.js) - the
+   per-app registry the design describes is not built yet.
 
 ====================================================================
 PROVING IT WITHOUT ADB

@@ -41,13 +41,13 @@ its finding numbers stay stable; read these alongside it.
 | Finding | Correction |
 |---|---|
 | `C4` | There is no lock emoji in the companion badge — it reads `Code: …`. The tray emoji (📱 📴 ⏹ 🖥 📂 📋) and the Android `➔ ⟷` chips are real and still need replacing. |
-| `A14` | The infinite pulse is real (`interconnect.kt:318`). "Ignores the system animation scale" is **unproven** — Compose 1.7 honours `LocalMotionDurationScale`. Verify on a device; do not assert it. |
+| `A14` | The infinite pulse is real (`ui/ConnectScreen.kt`). "Ignores the system animation scale" is **unproven** — Compose 1.7 honours `LocalMotionDurationScale`. Verify on a device; do not assert it. |
 | `B4` | Low, not Medium. The two values are `ColorOSGreen` and `ColorOSGreenDark`: the same hue, adjacent shades. |
 | `S1` | 22 inline `style=""` attributes, not "about 20". All 22 are gone from the shipped code. |
 | `S3` | `.btn-secondary` still had no CSS rule. It now exists, and the 4 uses are styled. |
 
-One thing the audit missed: `scripts/ensure-deps.js` checks five modules but
-**not `qrcode`**, which `package.json` declares and QR pairing needs.
+`scripts/ensure-deps.js` checks all six dependencies, including `qrcode`,
+which `package.json` declares and QR pairing needs.
 
 ## Locked decisions
 

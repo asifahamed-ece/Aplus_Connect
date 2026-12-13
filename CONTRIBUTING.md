@@ -89,11 +89,14 @@ steps. It is GPL-3.0 and ships as its own APK.
 
 ## Checks
 
-Be honest about what you ran. This repository has **no test runner, linter,
-typechecker, formatter, or CI workflow** for the desktop app. The available
-checks are:
+Be honest about what you ran. This repository has **no linter, typechecker,
+formatter, or unit-test framework** for the desktop app; the CI workflow
+(`.github/workflows/ci.yml`) runs `node --check` over the JS files plus
+`npm test`. The available checks are:
 
 - `node --check <file>` for syntax,
+- `npm test` — the `scripts/check-*.js` and `scripts/protocol-check.js` node
+  checks,
 - launching the app with `npm start` and exercising the change by hand,
 - `node scripts/check-file-history.js` (`npm run check:history`) for the history
   logic,

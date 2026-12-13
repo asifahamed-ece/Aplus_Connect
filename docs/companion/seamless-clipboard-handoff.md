@@ -1,5 +1,11 @@
 # Seamless clipboard: handoff document
 
+> **Superseded.** This describes the original clipboard-handoff design built on
+> the accessibility-service copy watcher (`clip/ClipboardEventWatcher.kt`). That
+> service was deliberately removed — an enabled accessibility service makes
+> Google Wallet refuse contactless payments — and the mechanism is now the
+> keyboard fork (see [`keyboard-fork.md`](keyboard-fork.md)). Kept for history.
+
 **Project:** A+ Connect — a Linux desktop app that mirrors and controls an Android phone
 **Date:** 2026-11-11
 **Branch:** `feature/companion-foundation` (head: `ebae2a9`)
