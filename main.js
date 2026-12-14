@@ -7,7 +7,17 @@ if (process.platform === 'linux' && !process.env.CHROME_DESKTOP) {
 }
 const path = require('path');
 const fs = require('fs');
+const util = require('util');
 const { execFile } = require('child_process');
+
+// dbus-next's bundled usocket calls util.isError on every D-Bus write, and
+// Node 24 (Electron 44+) removed it — the first auth handshake then throws
+// TypeError and takes the app down. dbus-next 0.10.2 is the latest upstream
+// and still pins that usocket, so restore the one-liner it expects. Must run
+// before any service requires dbus-next (below).
+if (typeof util.isError !== 'function') {
+  util.isError = (value) => value instanceof Error;
+}
 
 // One A+ Connect at a time: a second launch focuses the window that is already
 // open instead of starting a rival tray icon, port binding and poll loop.
