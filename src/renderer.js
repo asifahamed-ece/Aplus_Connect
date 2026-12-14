@@ -2134,23 +2134,28 @@ async function loadClipboardHistory() {
  * when the desktop starts listening, and a nested function was out of its
  * reach (a ReferenceError that stopped the rest of that update).
  */
+function applyPairingQr(result) {
+  for (const id of ['pair-qr-image', 'companion-qr']) {
+    const image = $(id);
+    if (image) image.src = result.dataUrl;
+  }
+  const code = $('pair-qr-code');
+  if (code) code.textContent = result.info?.code || '------';
+  const badge = $('companion-code');
+  if (badge) badge.textContent = result.info?.code || '------';
+  applyPcName(result.info?.pcName);
+  for (const id of ['pair-qr-hint', 'companion-qr-hint']) {
+    const hint = $(id);
+    if (hint) hint.textContent = `${result.info?.pcName || 'This PC'} at ${result.info?.host}:${result.info?.port}`;
+  }
+}
+
 async function refreshPairingQr() {
   if (!window.api.getCompanionQr) return null;
   try {
     const result = await window.api.getCompanionQr();
     if (!result || !result.success) return null;
-
-    for (const id of ['pair-qr-image', 'companion-qr']) {
-      const image = $(id);
-      if (image) image.src = result.dataUrl;
-    }
-    const code = $('pair-qr-code');
-    if (code) code.textContent = result.info?.code || '------';
-    applyPcName(result.info?.pcName);
-    for (const id of ['pair-qr-hint', 'companion-qr-hint']) {
-      const hint = $(id);
-      if (hint) hint.textContent = `${result.info?.pcName || 'This PC'} at ${result.info?.host}:${result.info?.port}`;
-    }
+    applyPairingQr(result);
     return result;
   } catch {
     return null;
@@ -3034,6 +3039,9 @@ function initClipboard() {
         if (result && result.enabled !== wanted) {
           // The desktop disagreed - put the switch back where the truth is.
           killSwitch.checked = Boolean(result.enabled);
+          if (result.persisted === false) {
+            toast('Could not save the companion switch — settings file unwritable', 'err');
+          }
         }
       } catch {
         killSwitch.checked = !wanted;
@@ -3049,6 +3057,24 @@ function initClipboard() {
   }
   if (window.api.onCompanionDisconnected) {
     window.api.onCompanionDisconnected(() => refreshCompanionInfo());
+  }
+  // A rotated pairing code pushes a fresh QR: an open pairing dialog must
+  // never keep showing the expired code (finding 2, Batch 2 review HIGH-1).
+  if (window.api.onCompanionPairingCode) {
+    window.api.onCompanionPairingCode((d) => {
+      if (d && d.dataUrl && d.info) {
+        applyPairingQr(d);
+        // Codes rotate every ~4.5 minutes whether or not anyone is looking.
+        // Only toast when a pairing surface is actually on screen; the QR
+        // itself stays fresh either way via applyPairingQr() above.
+        const modal = $('modal-device');
+        const qrTab = $('tab-qr');
+        const pairingVisible = state.qrVisible
+          || !!(modal && !modal.hidden && qrTab && !qrTab.hidden);
+        if (pairingVisible) toast('Pairing code refreshed — use the new QR/code');
+      }
+      refreshCompanionInfo();
+    });
   }
   // The phone republishes its vitals every minute. Merge them into the stored
   // info block and redraw, so the battery moves without a full refresh.

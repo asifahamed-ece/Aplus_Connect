@@ -7,7 +7,17 @@ if (process.platform === 'linux' && !process.env.CHROME_DESKTOP) {
 }
 const path = require('path');
 const fs = require('fs');
+const util = require('util');
 const { execFile } = require('child_process');
+
+// dbus-next's bundled usocket calls util.isError on every D-Bus write, and
+// Node 24 (Electron 44+) removed it — the first auth handshake then throws
+// TypeError and takes the app down. dbus-next 0.10.2 is the latest upstream
+// and still pins that usocket, so restore the one-liner it expects. Must run
+// before any service requires dbus-next (below).
+if (typeof util.isError !== 'function') {
+  util.isError = (value) => value instanceof Error;
+}
 
 // One A+ Connect at a time: a second launch focuses the window that is already
 // open instead of starting a rival tray icon, port binding and poll loop.
@@ -25,6 +35,27 @@ if (!gotTheLock) {
   });
 }
 
+/** Surface silent failures instead of letting them take the app down tracelessly.
+ *
+ * After a crash-level event the main process is in an undefined state (dangling
+ * adb/scrcpy children, corrupted in-memory state, dropped IPC handlers), so we
+ * log and exit rather than keep running blind.
+ */
+// Declared above the handlers (not with the other state below): a throw
+// during the service requires would otherwise hit the TDZ on `isQuitting`.
+let isQuitting = false;
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err && err.stack ? err.stack : String(err));
+  if (isQuitting) return; // already shutting down cleanly; don't fight it
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason && reason.stack ? reason.stack : String(reason));
+  if (isQuitting) return;
+  process.exit(1);
+});
+
 const AdbService = require('./services/adb');
 const ScrcpyService = require('./services/scrcpy');
 const FileTransferService = require('./services/file-transfer');
@@ -39,7 +70,7 @@ const { DesktopNotify } = require('./services/desktop-notify');
 
 let mainWindow = null;
 let tray = null;
-let isQuitting = false;
+// `isQuitting` is declared above the crash handlers (TDZ safety).
 
 // Initialize Core Services
 const adb = new AdbService();
@@ -489,6 +520,24 @@ function setupServiceEvents() {
     sendToRenderer('event:companion-enabled', data);
   });
 
+  // A rotated pairing code must reach an open pairing dialog at once,
+  // otherwise the QR on screen silently expires under the user.
+  companion.on('pairing-code-updated', () => {
+    // Snapshot once: pairingQrDataUrl() already encodes pairingInfo(), so
+    // reuse that snapshot instead of re-reading (which could mix generations
+    // if a second rotation lands mid-generation).
+    const info = companion.pairingInfo();
+    companion.pairingQrDataUrl()
+      .then((dataUrl) => {
+        if (companion.pairingCode !== info.code) return; // superseded by a newer rotation
+        sendToRenderer('event:companion-pairing-code', { dataUrl, info });
+      })
+      .catch((e) => {
+        console.error('[main] could not refresh pairing QR:', e.message);
+        sendToRenderer('event:toast', { message: 'Could not refresh the pairing QR — reopen the pairing dialog', kind: 'err' });
+      });
+  });
+
   companion.on('client-paired', (data) => {
     console.log(`[companion] paired phone: ${data.deviceName} (${data.deviceId})`);
     // One transport per event: once the companion is up, notifications come
@@ -525,7 +574,7 @@ function setupServiceEvents() {
         .then((devices) => {
           if (devices && devices.length > 0) notifications.start(devices[0].id);
         })
-        .catch(() => {});
+        .catch((err) => console.error('[main] could not restart ADB notification poller:', err.message));
     }
     updateTrayMenu();
     sendToRenderer('event:companion-disconnected', data);
@@ -780,6 +829,8 @@ function setupIpcHandlers() {
   ipcMain.on('window:close', () => { if (mainWindow) mainWindow.close(); });
 
   // ADB Handlers
+  // Reject on adb failure: resolving [] would look exactly like "phone
+  // unplugged" to the renderer and tear the session down for the wrong reason.
   ipcMain.handle('adb:getDevices', async () => adb.getDevices());
   // The renderer can be reloaded (devtools, crash) while the main process
   // keeps the connection, so it asks for the current device instead of
@@ -946,8 +997,18 @@ function setupIpcHandlers() {
     return companion.getInfo();
   });
   ipcMain.handle('companion:setCode', async (_, code) => {
+    // A caller-supplied code becomes the current code with a fresh TTL and
+    // the outgoing code kept through the grace window. Anything else is a
+    // caller bug: reject loudly instead of silently rotating to a random
+    // code the caller never asked for.
+    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) {
+      throw new Error('pairing code must be a 6-digit string');
+    }
+    companion.previousPairingCode = companion.pairingCode;
+    companion.previousPairingCodeExpiresAt = Date.now() + 2 * 60 * 1000;
     companion.pairingCode = code;
-    companion.saveSettings();
+    companion.pairingCodeExpiresAt = Date.now() + 5 * 60 * 1000;
+    companion.emit('pairing-code-updated', { code, expiresAt: companion.pairingCodeExpiresAt });
     return companion.getInfo();
   });
   ipcMain.handle('companion:setDestinationDir', async (_, dirPath) => {
@@ -1020,18 +1081,39 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
-  // Tell the phone to stop capturing before this process disappears: otherwise
-  // it holds a projection and an encoder with nobody to send to.
-  if (mirror) stopMirror('requested');
-  isQuitting = true;
-  adb.stopPolling();
-  scrcpy.stop();
-  companion.stop();
-  clipboardSync.stop();
-  notifications.stop();
-  mpris.stop();
-  desktopSend.stop();
+let quitInProgress = false;
+let quitTeardownDone = false;
+app.on('before-quit', async (event) => {
+  if (quitTeardownDone) return; // our own final app.quit() below: let it through
+  // Block every other quit while teardown runs (window-all-closed after the
+  // window closes mid-teardown, a second app.quit(), ...). Returning without
+  // preventDefault would let Electron terminate before the teardown below
+  // finishes — scrcpy.stop() alone can take seconds.
+  event.preventDefault();
+  if (quitInProgress) return;
+  quitInProgress = true;
+
+  try {
+    // Tell the phone to stop capturing before this process disappears: otherwise
+    // it holds a projection and an encoder with nobody to send to.
+    if (mirror) stopMirror('requested');
+    isQuitting = true;
+    adb.stopPolling();
+    // Await scrcpy so a SIGTERM-ignoring client is SIGKILLed (bounded inside
+    // stop()) instead of orphaned holding the phone encoder and stay-awake.
+    try { await scrcpy.stop(); } catch (e) { console.error('[main] scrcpy stop failed:', e.message); }
+    companion.stop();
+    clipboardSync.stop();
+    notifications.stop();
+    mpris.stop();
+    desktopSend.stop();
+  } catch (err) {
+    console.error('[main] error during quit teardown:', err.message);
+  } finally {
+    quitTeardownDone = true;
+    quitInProgress = false;
+    app.quit();
+  }
 });
 
 app.on('window-all-closed', () => {

@@ -6,6 +6,41 @@ All notable changes to A+ Connect are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.1.6] — 2026-12-14
+
+Failure-hardening release: errors that used to vanish silently now surface,
+and mirroring teardown no longer strands the phone or crashes the companion.
+
+### Fixed
+
+- **Closing the scrcpy window no longer leaves the phone stuck on
+  stay-awake.** A natural scrcpy exit (window closed, cable pulled) skipped
+  device restoration; it now wakes the display and undoes `--stay-awake`
+  unless a newer session has already taken over the device.
+- **Quitting mid-mirror completes teardown.** A second quit arriving while
+  `before-quit` awaited scrcpy shutdown could be let through mid-teardown;
+  intermediate quits are now blocked until teardown finishes.
+- **The companion app no longer crashes when the system stops a
+  projection.** The encoder drain thread could read its output buffer after
+  the codec was released underneath it (native abort, process restart,
+  dropped companion link). Teardown now joins the drain thread before
+  releasing the codec, and the link stays up when sharing is stopped from
+  the phone.
+- **Unreachable phones are not fabricated.** `getDeviceInfo` throws when all
+  probes fail or return empty (including an empty battery probe) instead of
+  reporting a phantom device at 100% battery; sustained polling failures
+  now disconnect after three misses.
+- **Pairing works across code rotation.** Codes auto-refresh before expiry
+  with a two-minute grace window for the outgoing code, rollbacks keep
+  in-memory state consistent with failed saves, and the desktop QR refreshes
+  live — with the toast only when a pairing surface is actually visible.
+- **Clipboard errors no longer spam at poll rate.** Missing-tool (ENOENT)
+  and other read failures are rate-limited to once a minute.
+- Silent failures across ADB, clipboard, notifications, media artwork,
+  file transfers and pairing persistence now log and propagate instead of
+  being swallowed; new regression suites cover scrcpy lifecycle, ADB
+  failures, companion regressions and quick fixes.
+
 ## [1.1.5] — 2026-11-22
 
 Both halves ship in this release: the desktop AppImage and the Android

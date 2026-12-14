@@ -171,8 +171,22 @@ class ScreenMirror(
     }
 
     private fun release() {
-        drain?.interrupt()
+        // The drain thread must be finished before the codec is released
+        // under it: interrupt alone does not stop a thread blocked in
+        // dequeueOutputBuffer, and a buffer copied after release faults in
+        // native memcpy (observed as a process crash ~1s after the system
+        // stopped the projection). The loop wakes every DRAIN_TIMEOUT_US and
+        // re-checks `running`, so it exits promptly once stop() clears it.
+        val thread = drain
         drain = null
+        thread?.interrupt()
+        if (thread != null && thread !== Thread.currentThread()) {
+            try {
+                thread.join(DRAIN_JOIN_MS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
 
         try {
             codec?.stop()
@@ -213,6 +227,17 @@ class ScreenMirror(
                 }
 
                 if (index < 0) continue
+                if (!running) {
+                    // Stopping: hand the buffer straight back without reading
+                    // it — release() is joining this thread before the codec
+                    // is released, and a read racing that release is the
+                    // crash this guards.
+                    try {
+                        active.releaseOutputBuffer(index, false)
+                    } catch (e: Exception) {
+                    }
+                    break
+                }
                 if (info.size <= 0) {
                     active.releaseOutputBuffer(index, false)
                     continue
@@ -309,5 +334,8 @@ class ScreenMirror(
         private const val MIME = "video/avc"
 
         private const val DRAIN_TIMEOUT_US = 10_000L
+
+        /** Bound on waiting for the drain thread to finish during release. */
+        private const val DRAIN_JOIN_MS = 1_000L
     }
 }

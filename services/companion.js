@@ -16,6 +16,20 @@ const DEFAULT_PORT = 24443;
 const PAIRING_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
+ * How long a previously-shown code stays valid after a refresh. The phone may
+ * have the old code on screen and be mid-pairing when the desktop rotates it,
+ * so honour it for a short grace window instead of stranding the user.
+ */
+const PAIRING_CODE_GRACE_MS = 2 * 60 * 1000;
+
+/**
+ * How close to expiry a code is allowed to get before it is rotated
+ * automatically. Below this, `ensureValidPairingCode` generates a new one so
+ * the phone is never handed a code that is about to die.
+ */
+const PAIRING_CODE_REFRESH_THRESHOLD_MS = 30 * 1000;
+
+/**
  * How long to wait for the phone's hash before giving up and just downloading.
  *
  * A phone that is busy hashing a large file, or an older build that does not
@@ -153,6 +167,12 @@ class CompanionService extends EventEmitter {
     this.pairedDevices = {};
     this.pairingCode = null;
     this.pairingCodeExpiresAt = 0;
+    /**
+     * The code rotated out by `ensureValidPairingCode`. It stays valid for a
+     * grace window so a phone mid-pairing with the old code is not stranded.
+     */
+    this.previousPairingCode = null;
+    this.previousPairingCodeExpiresAt = 0;
     // The same folder the ADB transport pulls into. Two transports saving the
     // same feature into two different places is how a user ends up unable to
     // find a file they just downloaded.
@@ -167,6 +187,7 @@ class CompanionService extends EventEmitter {
 
     /** Where the switch is remembered. Overridable so a check can use a temp. */
     this.settingsFile = options.settingsFile || SETTINGS_FILE;
+    this.pairedDevicesFile = options.pairedDevicesFile || PAIRED_DEVICES_FILE;
 
     // Folder listings the user is waiting for, by the path they asked for.
     // A Map rather than a single slot: two folders can be asked for in quick
@@ -204,6 +225,42 @@ class CompanionService extends EventEmitter {
   generatePairingCode() {
     this.pairingCode = String(Math.floor(100000 + Math.random() * 900000));
     this.pairingCodeExpiresAt = Date.now() + PAIRING_CODE_TTL_MS;
+    this.previousPairingCode = null;
+    this.previousPairingCodeExpiresAt = 0;
+    this.emit('pairing-code-updated', {
+      code: this.pairingCode,
+      expiresAt: this.pairingCodeExpiresAt,
+    });
+    return this.pairingCode;
+  }
+
+  /**
+   * Make sure a usable pairing code exists, rotating it automatically when it
+   * is expired or within the refresh threshold.
+   *
+   * The phone pins nothing about the code itself (only the certificate
+   * fingerprint), so rotating it is safe: the phone types whatever is on
+   * screen, and a grace window keeps a recently-shown code valid mid-pairing.
+   *
+   * @param force - generate a new code even if the current one is still fresh
+   * @returns the current (possibly newly generated) pairing code
+   */
+  ensureValidPairingCode(force = false) {
+    const now = Date.now();
+    const stale = force
+      || !this.pairingCode
+      || now > this.pairingCodeExpiresAt
+      || this.pairingCodeExpiresAt - now < PAIRING_CODE_REFRESH_THRESHOLD_MS;
+
+    if (!stale) return this.pairingCode;
+
+    // Keep the outgoing code valid through the grace window so a phone already
+    // pairing with it is not stranded.
+    this.previousPairingCode = this.pairingCode;
+    this.previousPairingCodeExpiresAt = now + PAIRING_CODE_GRACE_MS;
+
+    this.pairingCode = String(Math.floor(100000 + Math.random() * 900000));
+    this.pairingCodeExpiresAt = now + PAIRING_CODE_TTL_MS;
     this.emit('pairing-code-updated', {
       code: this.pairingCode,
       expiresAt: this.pairingCodeExpiresAt,
@@ -213,13 +270,23 @@ class CompanionService extends EventEmitter {
 
   isPairingCodeValid(code) {
     if (!code || typeof code !== 'string') return false;
-    return code === this.pairingCode && Date.now() <= this.pairingCodeExpiresAt;
+    if (code === this.pairingCode && Date.now() <= this.pairingCodeExpiresAt) return true;
+    // Grace window: a code rotated out by ensureValidPairingCode is still
+    // honoured for a short while so an in-flight pairing does not fail.
+    if (
+      code === this.previousPairingCode
+      && this.previousPairingCodeExpiresAt > 0
+      && Date.now() <= this.previousPairingCodeExpiresAt
+    ) {
+      return true;
+    }
+    return false;
   }
 
   loadPairedDevices() {
     try {
-      if (fs.existsSync(PAIRED_DEVICES_FILE)) {
-        this.pairedDevices = JSON.parse(fs.readFileSync(PAIRED_DEVICES_FILE, 'utf8'));
+      if (fs.existsSync(this.pairedDevicesFile)) {
+        this.pairedDevices = JSON.parse(fs.readFileSync(this.pairedDevicesFile, 'utf8'));
         return;
       }
     } catch (e) {
@@ -230,10 +297,12 @@ class CompanionService extends EventEmitter {
 
   savePairedDevices() {
     try {
-      fs.mkdirSync(path.dirname(PAIRED_DEVICES_FILE), { recursive: true });
-      fs.writeFileSync(PAIRED_DEVICES_FILE, JSON.stringify(this.pairedDevices, null, 2), 'utf8');
+      fs.mkdirSync(path.dirname(this.pairedDevicesFile), { recursive: true });
+      fs.writeFileSync(this.pairedDevicesFile, JSON.stringify(this.pairedDevices, null, 2), 'utf8');
+      return true;
     } catch (e) {
-      console.warn('[companion] could not save paired devices:', e.message);
+      console.error('[companion] could not save paired devices:', e.message);
+      return false;
     }
   }
 
@@ -262,8 +331,10 @@ class CompanionService extends EventEmitter {
         JSON.stringify({ enabled: this.enabled }, null, 2),
         'utf8'
       );
+      return true;
     } catch (e) {
-      console.warn('[companion] could not save the companion settings:', e.message);
+      console.error('[companion] could not save the companion settings:', e.message);
+      return false;
     }
   }
 
@@ -284,10 +355,16 @@ class CompanionService extends EventEmitter {
    */
   setEnabled(enabled) {
     const next = Boolean(enabled);
-    if (next === this.enabled) return { enabled: this.enabled };
+    if (next === this.enabled) return { enabled: this.enabled, persisted: true };
 
+    const previous = this.enabled;
     this.enabled = next;
-    this.saveSettings();
+    if (!this.saveSettings()) {
+      // Persistence failed: the switch the UI shows must match the state
+      // that survives a restart, or "off" would silently come back "on".
+      this.enabled = previous;
+      return { enabled: this.enabled, persisted: false };
+    }
 
     if (this.enabled) {
       this.start();
@@ -302,13 +379,18 @@ class CompanionService extends EventEmitter {
 
     this.emit('enabled-changed', { enabled: this.enabled });
     this.updateStatus();
-    return { enabled: this.enabled };
+    return { enabled: this.enabled, persisted: true };
   }
 
   unpairDevice(deviceId) {
     if (this.pairedDevices[deviceId]) {
+      const removed = this.pairedDevices[deviceId];
       delete this.pairedDevices[deviceId];
-      this.savePairedDevices();
+      if (!this.savePairedDevices()) {
+        // The device would reappear on restart; keep it paired here too.
+        this.pairedDevices[deviceId] = removed;
+        return false;
+      }
       for (const socket of this.clients) {
         if (socket.deviceId === deviceId) {
           socket.destroy();
@@ -391,7 +473,7 @@ class CompanionService extends EventEmitter {
       this.emit('listening', {
         port: this.port,
         address: this.localAddress(),
-        code: this.pairingCode,
+        code: this.ensureValidPairingCode(),
         fingerprint: this.fingerprint,
       });
       this.emit('status', { status: 'listening', detail: `Code: ${this.pairingCode}` });
@@ -716,9 +798,34 @@ class CompanionService extends EventEmitter {
     let destDir;
     let targetPath;
     if (forViewing && this.previewCache) {
-      const reserved = this.previewCache.reserve(null, name);
-      targetPath = reserved.targetPath;
-      destDir = path.dirname(targetPath);
+      let reserved;
+      try {
+        reserved = this.previewCache.reserve(null, name);
+      } catch (e) {
+        // The preview cache is an optimisation, not a gate: if it cannot
+        // allocate a path, fall back to the normal destination so the preview
+        // still opens instead of the whole transfer dying.
+        console.error(`[companion] preview cache reserve failed: ${e.message}`);
+        reserved = null;
+      }
+      if (reserved) {
+        targetPath = reserved.targetPath;
+        destDir = path.dirname(targetPath);
+      } else {
+        destDir = this.destinationDir || path.join(os.homedir(), 'Downloads', 'A+Connect');
+        if (!fs.existsSync(destDir)) {
+          try { fs.mkdirSync(destDir, { recursive: true }); } catch {}
+        }
+        let safeName = path.basename(name || 'transfer').replace(/[\/\\:*?"<>|\x00-\x1f\x7f]/g, '_');
+        targetPath = path.join(destDir, safeName);
+        let counter = 1;
+        const ext = path.extname(safeName);
+        const base = path.basename(safeName, ext);
+        while (fs.existsSync(targetPath)) {
+          safeName = `${base} (${counter++})${ext}`;
+          targetPath = path.join(destDir, safeName);
+        }
+      }
     } else {
       destDir = this.destinationDir || path.join(os.homedir(), 'Downloads', 'A+Connect');
       if (!fs.existsSync(destDir)) {
@@ -801,15 +908,22 @@ class CompanionService extends EventEmitter {
       // A finished preview is recorded under the bytes actually received; the
       // phone's earlier hash may be stale if the file changed during transfer.
       if (transfer.forViewing && this.previewCache) {
-        const actualHash = transfer.contentHash?.digest('hex');
-        if (actualHash) {
-          this.previewCache.commit(actualHash, {
-            name: transfer.name,
-            size: transfer.received,
-            phonePath: transfer.phonePath || '',
-            sourcePath: transfer.targetPath,
-          });
-          transfer.targetPath = this.previewCache.pathFor(actualHash, transfer.name);
+        try {
+          const actualHash = transfer.contentHash?.digest('hex');
+          if (actualHash) {
+            this.previewCache.commit(actualHash, {
+              name: transfer.name,
+              size: transfer.received,
+              phonePath: transfer.phonePath || '',
+              sourcePath: transfer.targetPath,
+            });
+            transfer.targetPath = this.previewCache.pathFor(actualHash, transfer.name);
+          }
+        } catch (e) {
+          // The cache is an optimisation: an unwritable cache must not kill
+          // the preview (or, via uncaughtException, the app). The file is
+          // already at the fallback path from handleFileStart.
+          console.error(`[companion] preview cache commit failed, keeping download: ${e.message}`);
         }
       }
       console.log(`[companion] file saved successfully to ${transfer.targetPath}`);
@@ -1334,7 +1448,7 @@ class CompanionService extends EventEmitter {
       });
     } else if (this.server) {
       this.status = 'listening';
-      this.emit('status', { status: 'listening', detail: `Code: ${this.pairingCode}` });
+      this.emit('status', { status: 'listening', detail: `Code: ${this.ensureValidPairingCode()}` });
     } else {
       this.status = 'stopped';
       this.emit('status', { status: 'stopped', detail: null });
@@ -1353,6 +1467,8 @@ class CompanionService extends EventEmitter {
 
   /** Everything the phone needs to pair, in one object. */
   pairingInfo() {
+    // Single source for QR and info: never hand out an expired code.
+    this.ensureValidPairingCode();
     return protocol.buildPairingPayload({
       pcName: this.pcName || 'This PC',
       host: this.localAddress(),
@@ -1380,6 +1496,7 @@ class CompanionService extends EventEmitter {
   }
 
   getInfo() {
+    this.ensureValidPairingCode();
     return {
       status: this.status,
       port: this.port,

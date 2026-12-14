@@ -97,26 +97,46 @@ class ScrcpyService extends EventEmitter {
       this.isRunning = true;
       this.deviceId = deviceId || null;
       this.stopping = false;
+      this._stopWaiters = [];
       this.emit('started', { deviceId, args });
 
-      this.process.stdout.on('data', (data) => {
+      // Capture this session's process: stop()+start() can replace
+      // this.process before the old child's 'close' arrives, and that stale
+      // close must not clear the new session's state (finding 11).
+      const proc = this.process;
+      const procDevice = deviceId || null;
+
+      proc.stdout.on('data', (data) => {
         const text = data.toString();
         this.emit('log', text);
       });
 
-      this.process.stderr.on('data', (data) => {
+      proc.stderr.on('data', (data) => {
         const text = data.toString();
         this.emit('error-log', text);
       });
 
-      this.process.on('close', (code) => {
+      proc.on('close', (code) => {
+        // Always wake stop() waiters for THIS specific process
+        const waiters = proc._stopWaiters || [];
+        proc._stopWaiters = [];
+        for (const resolve of waiters) resolve({ code });
+
+        // Restore the device whenever this process ends, unless a newer
+        // session has already started on the same device. The
+        // `this.process === proc` arm is the natural-exit case (user closed
+        // the scrcpy window / phone unplugged): the process is still current
+        // here and stop() was never called, so without it stay-awake strands.
+        if (this.process === proc || !this.process || this.deviceId !== procDevice) {
+          this.restoreDevice(procDevice);
+        }
+
+        const isCurrent = this.process === proc;
+        if (!isCurrent) return; // stale close: a newer session owns the state (or stop() detached)
+
         this.isRunning = false;
         this.process = null;
-        const device = this.deviceId;
         this.deviceId = null;
-
-        // Always leave the phone awake and usable, however the client ended.
-        this.restoreDevice(device);
 
         if (!this.stopping) {
           this.stopping = false;
@@ -124,7 +144,12 @@ class ScrcpyService extends EventEmitter {
         }
       });
 
-      this.process.on('error', (err) => {
+      proc.on('error', (err) => {
+        const waiters = proc._stopWaiters || [];
+        proc._stopWaiters = [];
+        for (const resolve of waiters) resolve({ code: -1, error: err });
+
+        if (this.process !== proc) return; // stale error from a previous session
         this.isRunning = false;
         this.process = null;
         // Node throws when an 'error' event has no listener, which would take
@@ -155,24 +180,66 @@ class ScrcpyService extends EventEmitter {
     run(['svc', 'power', 'stayon', 'false']);
   }
 
-  stop() {
+  async stop() {
     if (!this.process) return { success: false, message: 'Not running' };
 
     this.stopping = true;
-    try {
-      this.process.kill('SIGTERM');
-      // If the client ignores SIGTERM, make sure it cannot linger.
-      setTimeout(() => {
-        try {
-          this.process?.kill('SIGKILL');
-        } catch {}
-      }, 2500).unref?.();
-    } catch {}
+    const proc = this.process;
 
+    // Detach synchronously (the pre-existing contract callers rely on):
+    // stop()+start() back-to-back must work, and the old child's late
+    // 'close' is ignored via the identity guard in start().
     this.isRunning = false;
     this.process = null;
+    this.deviceId = null;
     this.emit('stopped', { code: 0 });
-    return { success: true };
+
+    // The returned promise resolves when the child actually exits, so the
+    // quit path can await it: a SIGTERM-ignoring scrcpy is SIGKILLed before
+    // the main process dies (finding 12). Timers are deliberately NOT
+    // unref'd — they keep the event loop alive for the escalation to fire.
+    const exited = new Promise((resolve) => {
+      if (!proc._stopWaiters) proc._stopWaiters = [];
+      proc._stopWaiters.push(resolve);
+    });
+
+    try {
+      proc.kill('SIGTERM');
+    } catch {}
+
+    const killTimer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch {}
+    }, 2500);
+
+    // Bound the wait so a wedged child can never hang shutdown forever.
+    const boundTimer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch {}
+      const waiters = proc._stopWaiters || [];
+      proc._stopWaiters = [];
+      for (const resolve of waiters) resolve({ code: -1, timeout: true });
+    }, 5000);
+
+    let safetyTimer;
+    const safety = new Promise((resolve) => {
+      safetyTimer = setTimeout(() => resolve({ success: true, timeout: true }), 5500);
+    });
+
+    const cleanup = () => {
+      clearTimeout(killTimer);
+      clearTimeout(boundTimer);
+      clearTimeout(safetyTimer);
+    };
+
+    return Promise.race([
+      exited.then(({ code, timeout }) => {
+        cleanup();
+        return { success: true, code, timeout: !!timeout };
+      }),
+      safety.then((res) => {
+        cleanup();
+        return res;
+      }),
+    ]);
   }
 }
 
