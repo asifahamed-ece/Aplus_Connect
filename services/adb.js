@@ -87,6 +87,16 @@ class AdbService extends EventEmitter {
         this.exec(['-s', deviceId, 'shell', 'df', '-h', '/sdcard'])
       ]);
 
+      // A phone that vanished between getDevices() and here rejects every
+      // probe. Returning defaults (100% battery, "OPPO Device") would report
+      // a phantom phone as present, so fail loudly instead. Model alone is
+      // not enough either: marketName is probe 3, model is probe 1.
+      const modelOk = model.status === 'fulfilled' && model.value;
+      const marketOk = marketName.status === 'fulfilled' && marketName.value;
+      if (!modelOk && !marketOk && batteryRaw.status !== 'fulfilled') {
+        throw new Error('device unreachable: model and battery probes failed');
+      }
+
       const battery = { level: 100, isCharging: false, tempC: 25 };
       if (batteryRaw.status === 'fulfilled' && batteryRaw.value) {
         const levelMatch = batteryRaw.value.match(/level:\s*(\d+)/i);
@@ -206,9 +216,12 @@ class AdbService extends EventEmitter {
         const devices = await this.getDevices();
         const active = devices.find(d => d.state === 'device');
         if (active) {
-          missedPolls = 0;
           const isNewDevice = !this.connectedDevice || this.connectedDevice.id !== active.id;
           const info = await this.getDeviceInfo(active.id);
+          // Reset only after a fully successful tick: resetting before the
+          // probes would mask sustained getDeviceInfo failures forever
+          // (each tick would reset to 0, throw, and land back at 1).
+          missedPolls = 0;
           this.connectedDevice = info;
           this.emit(isNewDevice ? 'device-connected' : 'telemetry-updated', info);
         } else {
@@ -221,7 +234,15 @@ class AdbService extends EventEmitter {
         }
       } catch (e) {
         console.error('Polling error:', e);
-        // Don't count errors as missed polls - they may be transient adb server issues
+        // A dead adb server throws forever; counting errors toward the same
+        // disconnect threshold as empty polls means sustained failure still
+        // tears the session down, while a single transient error does not.
+        missedPolls += 1;
+        if (this.connectedDevice && missedPolls >= DISCONNECT_THRESHOLD) {
+          const last = this.connectedDevice;
+          this.connectedDevice = null;
+          this.emit('device-disconnected', last);
+        }
       } finally {
         // Reschedule only after this tick fully completes, so two ticks never
         // overlap and race on `connectedDevice`. A stalled or errored tick still

@@ -187,6 +187,7 @@ class CompanionService extends EventEmitter {
 
     /** Where the switch is remembered. Overridable so a check can use a temp. */
     this.settingsFile = options.settingsFile || SETTINGS_FILE;
+    this.pairedDevicesFile = options.pairedDevicesFile || PAIRED_DEVICES_FILE;
 
     // Folder listings the user is waiting for, by the path they asked for.
     // A Map rather than a single slot: two folders can be asked for in quick
@@ -256,7 +257,7 @@ class CompanionService extends EventEmitter {
     // Keep the outgoing code valid through the grace window so a phone already
     // pairing with it is not stranded.
     this.previousPairingCode = this.pairingCode;
-    this.previousPairingCodeExpiresAt = this.pairingCodeExpiresAt;
+    this.previousPairingCodeExpiresAt = now + PAIRING_CODE_GRACE_MS;
 
     this.pairingCode = String(Math.floor(100000 + Math.random() * 900000));
     this.pairingCodeExpiresAt = now + PAIRING_CODE_TTL_MS;
@@ -284,8 +285,8 @@ class CompanionService extends EventEmitter {
 
   loadPairedDevices() {
     try {
-      if (fs.existsSync(PAIRED_DEVICES_FILE)) {
-        this.pairedDevices = JSON.parse(fs.readFileSync(PAIRED_DEVICES_FILE, 'utf8'));
+      if (fs.existsSync(this.pairedDevicesFile)) {
+        this.pairedDevices = JSON.parse(fs.readFileSync(this.pairedDevicesFile, 'utf8'));
         return;
       }
     } catch (e) {
@@ -296,8 +297,8 @@ class CompanionService extends EventEmitter {
 
   savePairedDevices() {
     try {
-      fs.mkdirSync(path.dirname(PAIRED_DEVICES_FILE), { recursive: true });
-      fs.writeFileSync(PAIRED_DEVICES_FILE, JSON.stringify(this.pairedDevices, null, 2), 'utf8');
+      fs.mkdirSync(path.dirname(this.pairedDevicesFile), { recursive: true });
+      fs.writeFileSync(this.pairedDevicesFile, JSON.stringify(this.pairedDevices, null, 2), 'utf8');
       return true;
     } catch (e) {
       console.error('[companion] could not save paired devices:', e.message);
@@ -354,10 +355,16 @@ class CompanionService extends EventEmitter {
    */
   setEnabled(enabled) {
     const next = Boolean(enabled);
-    if (next === this.enabled) return { enabled: this.enabled };
+    if (next === this.enabled) return { enabled: this.enabled, persisted: true };
 
+    const previous = this.enabled;
     this.enabled = next;
-    this.saveSettings();
+    if (!this.saveSettings()) {
+      // Persistence failed: the switch the UI shows must match the state
+      // that survives a restart, or "off" would silently come back "on".
+      this.enabled = previous;
+      return { enabled: this.enabled, persisted: false };
+    }
 
     if (this.enabled) {
       this.start();
@@ -372,13 +379,18 @@ class CompanionService extends EventEmitter {
 
     this.emit('enabled-changed', { enabled: this.enabled });
     this.updateStatus();
-    return { enabled: this.enabled };
+    return { enabled: this.enabled, persisted: true };
   }
 
   unpairDevice(deviceId) {
     if (this.pairedDevices[deviceId]) {
+      const removed = this.pairedDevices[deviceId];
       delete this.pairedDevices[deviceId];
-      this.savePairedDevices();
+      if (!this.savePairedDevices()) {
+        // The device would reappear on restart; keep it paired here too.
+        this.pairedDevices[deviceId] = removed;
+        return false;
+      }
       for (const socket of this.clients) {
         if (socket.deviceId === deviceId) {
           socket.destroy();
@@ -461,7 +473,7 @@ class CompanionService extends EventEmitter {
       this.emit('listening', {
         port: this.port,
         address: this.localAddress(),
-        code: this.pairingCode,
+        code: this.ensureValidPairingCode(),
         fingerprint: this.fingerprint,
       });
       this.emit('status', { status: 'listening', detail: `Code: ${this.pairingCode}` });
@@ -896,15 +908,22 @@ class CompanionService extends EventEmitter {
       // A finished preview is recorded under the bytes actually received; the
       // phone's earlier hash may be stale if the file changed during transfer.
       if (transfer.forViewing && this.previewCache) {
-        const actualHash = transfer.contentHash?.digest('hex');
-        if (actualHash) {
-          this.previewCache.commit(actualHash, {
-            name: transfer.name,
-            size: transfer.received,
-            phonePath: transfer.phonePath || '',
-            sourcePath: transfer.targetPath,
-          });
-          transfer.targetPath = this.previewCache.pathFor(actualHash, transfer.name);
+        try {
+          const actualHash = transfer.contentHash?.digest('hex');
+          if (actualHash) {
+            this.previewCache.commit(actualHash, {
+              name: transfer.name,
+              size: transfer.received,
+              phonePath: transfer.phonePath || '',
+              sourcePath: transfer.targetPath,
+            });
+            transfer.targetPath = this.previewCache.pathFor(actualHash, transfer.name);
+          }
+        } catch (e) {
+          // The cache is an optimisation: an unwritable cache must not kill
+          // the preview (or, via uncaughtException, the app). The file is
+          // already at the fallback path from handleFileStart.
+          console.error(`[companion] preview cache commit failed, keeping download: ${e.message}`);
         }
       }
       console.log(`[companion] file saved successfully to ${transfer.targetPath}`);
@@ -1429,7 +1448,7 @@ class CompanionService extends EventEmitter {
       });
     } else if (this.server) {
       this.status = 'listening';
-      this.emit('status', { status: 'listening', detail: `Code: ${this.pairingCode}` });
+      this.emit('status', { status: 'listening', detail: `Code: ${this.ensureValidPairingCode()}` });
     } else {
       this.status = 'stopped';
       this.emit('status', { status: 'stopped', detail: null });
@@ -1448,6 +1467,8 @@ class CompanionService extends EventEmitter {
 
   /** Everything the phone needs to pair, in one object. */
   pairingInfo() {
+    // Single source for QR and info: never hand out an expired code.
+    this.ensureValidPairingCode();
     return protocol.buildPairingPayload({
       pcName: this.pcName || 'This PC',
       host: this.localAddress(),
@@ -1475,6 +1496,7 @@ class CompanionService extends EventEmitter {
   }
 
   getInfo() {
+    this.ensureValidPairingCode();
     return {
       status: this.status,
       port: this.port,

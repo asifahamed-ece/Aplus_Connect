@@ -137,9 +137,12 @@ class FileTransferService extends EventEmitter {
     if (deviceId) args.push('-s', deviceId);
     args.push('shell', 'am', 'broadcast', '-a', 'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', `file://${remoteFilePath}`);
 
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       execFile(this.adbPath, args, { timeout: 5000 }, (error, stdout) => {
-        resolve(!error);
+        // Reject so callers can log the failure; the push itself already
+        // succeeded, and the call sites treat this as non-fatal.
+        if (error) reject(error);
+        else resolve(true);
       });
     });
   }

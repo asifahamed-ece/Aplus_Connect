@@ -85,7 +85,14 @@ function saveArt(base64) {
     fs.mkdirSync(dir, { recursive: true });
     const hash = crypto.createHash('sha256').update(base64).digest('hex').slice(0, 16);
     const file = path.join(dir, `${hash}.jpg`);
-    if (!fs.existsSync(file)) fs.writeFileSync(file, Buffer.from(base64, 'base64'));
+    if (!fs.existsSync(file)) {
+      // Write to a temp file and rename into place: a mid-write failure
+      // (disk full) must never leave a truncated .jpg that existsSync then
+      // treats as cached forever.
+      const tmp = `${file}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, Buffer.from(base64, 'base64'));
+      fs.renameSync(tmp, file);
+    }
     return `file://${file}`;
   } catch (e) {
     console.error(`[mpris] could not cache artwork: ${e.message}`);

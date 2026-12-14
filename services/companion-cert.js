@@ -35,6 +35,15 @@ function ensureCertificate(dir = DEFAULT_DIR) {
     );
   }
 
+  if (hasCert) {
+    // Re-assert 0600 on every call: installs upgraded from a build that
+    // created key.pem world-readable would otherwise keep the loose
+    // permissions forever.
+    try { fs.chmodSync(keyPath, '600'); } catch (e) {
+      console.warn(`[companion-cert] could not set key.pem permissions: ${e.message}`);
+    }
+  }
+
   if (!hasCert) {
     try {
       execFileSync('openssl', [

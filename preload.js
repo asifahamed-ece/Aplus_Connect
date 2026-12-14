@@ -109,5 +109,6 @@ contextBridge.exposeInMainWorld('api', {
   onCompanionDeviceInfo: (callback) => ipcRenderer.on('event:companion-device-info', (_, data) => callback(data)),
   onCompanionEnabled: (callback) => ipcRenderer.on('event:companion-enabled', (_, data) => callback(data)),
   onCompanionPaired: (callback) => ipcRenderer.on('event:companion-paired', (_, data) => callback(data)),
-  onCompanionDisconnected: (callback) => ipcRenderer.on('event:companion-disconnected', (_, data) => callback(data))
+  onCompanionDisconnected: (callback) => ipcRenderer.on('event:companion-disconnected', (_, data) => callback(data)),
+  onCompanionPairingCode: (callback) => ipcRenderer.on('event:companion-pairing-code', (_, data) => callback(data))
 });

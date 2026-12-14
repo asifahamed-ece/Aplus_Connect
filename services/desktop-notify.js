@@ -70,6 +70,8 @@ class DesktopNotify extends EventEmitter {
     this.ids = new Map();
     this.starting = null;
     this.bound = false;
+    /** When the last connect attempt failed; retries are throttled (see start). */
+    this.lastConnectFailureAt = 0;
   }
 
   /**
@@ -82,6 +84,11 @@ class DesktopNotify extends EventEmitter {
     if (this.daemon) {
       this.bindClosed();
       return true;
+    }
+    // Negative-cache failures: notify() is called per transfer-progress
+    // chunk, so a daemon-less session must not reconnect (and log) per call.
+    if (this.lastConnectFailureAt && Date.now() - this.lastConnectFailureAt < 30000) {
+      return false;
     }
     if (!this.starting) this.starting = this.connect();
     return this.starting;
@@ -98,7 +105,8 @@ class DesktopNotify extends EventEmitter {
       return true;
     } catch (e) {
       console.error(`[desktop-notify] no notification daemon: ${e.message}`);
-      this.starting = null; // a later call retries instead of reusing the failure
+      this.starting = null;
+      this.lastConnectFailureAt = Date.now(); // start() throttles the retry
       return false;
     }
   }

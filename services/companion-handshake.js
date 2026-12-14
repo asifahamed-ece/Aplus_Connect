@@ -91,7 +91,13 @@ function handleHello(host, socket, message, options = {}) {
       return false;
     }
 
-    remember(host, deviceId, deviceName, message.payload.secret);
+    if (!remember(host, deviceId, deviceName, message.payload.secret)) {
+      // The secret could not be persisted: trusting this socket would stage
+      // a pairing that silently vanishes on restart.
+      say(`pairing ${deviceName} (${deviceId}) NOT persisted; refusing`);
+      refuse(socket, protocol.REASONS.AUTH_FAILED);
+      return false;
+    }
     say(`re-paired ${deviceName} (${deviceId}) with the live code`);
     return finish(host, socket, message, deviceId, deviceName, true);
   }
@@ -107,20 +113,36 @@ function handleHello(host, socket, message, options = {}) {
     return false;
   }
 
-  remember(host, deviceId, deviceName, message.payload.secret);
+  if (!remember(host, deviceId, deviceName, message.payload.secret)) {
+    say(`pairing ${deviceName} (${deviceId}) NOT persisted; refusing`);
+    refuse(socket, protocol.REASONS.AUTH_FAILED);
+    return false;
+  }
   say(`newly paired with ${deviceName} (${deviceId})`);
   return finish(host, socket, message, deviceId, deviceName, true);
 }
 
-/** Stores a new secret for a device, and lets the host persist it. */
+/**
+ * Stores a new secret for a device, and lets the host persist it.
+ *
+ * Returns false (rolling back the in-memory entry) when the host reports
+ * the secret could not be saved: a pairing that only lives in RAM would
+ * silently vanish on restart while the phone believes it is trusted.
+ */
 function remember(host, deviceId, deviceName, secret) {
+  const previous = host.pairedDevices[deviceId];
   host.pairedDevices[deviceId] = {
     deviceId,
     deviceName,
     pairedAt: Date.now(),
     secret: String(secret),
   };
-  if (typeof host.savePairedDevices === 'function') host.savePairedDevices();
+  if (typeof host.savePairedDevices === 'function' && host.savePairedDevices() === false) {
+    if (previous) host.pairedDevices[deviceId] = previous;
+    else delete host.pairedDevices[deviceId];
+    return false;
+  }
+  return true;
 }
 
 /** Marks the socket trusted and answers with the ack. */

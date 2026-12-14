@@ -107,7 +107,7 @@ class ClipboardSyncService extends EventEmitter {
     } else if (this.child) {
       this.setStatus('syncing', this.deviceId);
     } else if (this.companion && this.companion.status === 'listening') {
-      this.setStatus('idle', `Companion ready (Code: ${this.companion.pairingCode})`);
+      this.setStatus('idle', `Companion ready (Code: ${this.companion.pairingInfo().code})`);
     } else {
       this.setStatus('idle');
     }
@@ -237,10 +237,18 @@ class ClipboardSyncService extends EventEmitter {
       const text = value && typeof value.then === 'function' ? await value : value;
       return typeof text === 'string' ? text : '';
     } catch (err) {
-      // No text on the clipboard (an image, or nothing at all). Log the failure
-      // so a broken clipboard tool is visible in the console instead of
-      // silently handing the phone an empty paste.
-      console.error(`[clipboard] readClipboard (${this.backend}):`, err.message);
+      // wl-paste/xclip exit non-zero whenever the clipboard holds an image
+      // or nothing — the normal state at the 300ms poll, not a broken tool.
+      // ENOENT (tool missing) stays loud; other failures (display errors,
+      // timeouts) are genuine but would spam at poll rate, so log at most
+      // once per backend per minute.
+      if (err.code === 'ENOENT') {
+        console.error(`[clipboard] readClipboard (${this.backend}): ${err.message}`);
+        this._readErrorLastLoggedAt = Date.now();
+      } else if (!this._readErrorLastLoggedAt || Date.now() - this._readErrorLastLoggedAt > 60000) {
+        console.error(`[clipboard] readClipboard (${this.backend}): ${err.message}`);
+        this._readErrorLastLoggedAt = Date.now();
+      }
       return '';
     }
   }
@@ -430,8 +438,10 @@ class ClipboardSyncService extends EventEmitter {
         try {
           this.child.send({ cmd: 'set', text });
           sent = true;
-        } catch {
-          // Bridge died between the check and the send.
+        } catch (err) {
+          // Bridge died between the check and the send: surface it so a
+          // clipboard that never reaches the phone is not mistaken for success.
+          console.error('[clipboard] bridge send failed:', err.message);
         }
       }
 
