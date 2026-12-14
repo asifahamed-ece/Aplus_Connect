@@ -239,12 +239,14 @@ class ClipboardSyncService extends EventEmitter {
     } catch (err) {
       // wl-paste/xclip exit non-zero whenever the clipboard holds an image
       // or nothing — the normal state at the 300ms poll, not a broken tool.
-      // ENOENT (tool missing) stays loud; other failures (display errors,
-      // timeouts) are genuine but would spam at poll rate, so log at most
-      // once per backend per minute.
+      // ENOENT (tool missing) is loud the first time; like other failures
+      // (display errors, timeouts) it is then rate-limited to once a minute,
+      // or a missing binary spams every 300ms poll.
       if (err.code === 'ENOENT') {
-        console.error(`[clipboard] readClipboard (${this.backend}): ${err.message}`);
-        this._readErrorLastLoggedAt = Date.now();
+        if (!this._readErrorLastLoggedAt || Date.now() - this._readErrorLastLoggedAt > 60000) {
+          console.error(`[clipboard] readClipboard (${this.backend}): ${err.message}`);
+          this._readErrorLastLoggedAt = Date.now();
+        }
       } else if (!this._readErrorLastLoggedAt || Date.now() - this._readErrorLastLoggedAt > 60000) {
         console.error(`[clipboard] readClipboard (${this.backend}): ${err.message}`);
         this._readErrorLastLoggedAt = Date.now();

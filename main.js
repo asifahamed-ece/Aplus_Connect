@@ -1072,10 +1072,16 @@ app.whenReady().then(() => {
 });
 
 let quitInProgress = false;
+let quitTeardownDone = false;
 app.on('before-quit', async (event) => {
-  if (quitInProgress) return; // second before-quit from our own app.quit() below
-  quitInProgress = true;
+  if (quitTeardownDone) return; // our own final app.quit() below: let it through
+  // Block every other quit while teardown runs (window-all-closed after the
+  // window closes mid-teardown, a second app.quit(), ...). Returning without
+  // preventDefault would let Electron terminate before the teardown below
+  // finishes — scrcpy.stop() alone can take seconds.
   event.preventDefault();
+  if (quitInProgress) return;
+  quitInProgress = true;
 
   try {
     // Tell the phone to stop capturing before this process disappears: otherwise
@@ -1094,6 +1100,8 @@ app.on('before-quit', async (event) => {
   } catch (err) {
     console.error('[main] error during quit teardown:', err.message);
   } finally {
+    quitTeardownDone = true;
+    quitInProgress = false;
     app.quit();
   }
 });

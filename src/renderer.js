@@ -3064,7 +3064,14 @@ function initClipboard() {
     window.api.onCompanionPairingCode((d) => {
       if (d && d.dataUrl && d.info) {
         applyPairingQr(d);
-        toast('Pairing code refreshed — use the new QR/code');
+        // Codes rotate every ~4.5 minutes whether or not anyone is looking.
+        // Only toast when a pairing surface is actually on screen; the QR
+        // itself stays fresh either way via applyPairingQr() above.
+        const modal = $('modal-device');
+        const qrTab = $('tab-qr');
+        const pairingVisible = state.qrVisible
+          || !!(modal && !modal.hidden && qrTab && !qrTab.hidden);
+        if (pairingVisible) toast('Pairing code refreshed — use the new QR/code');
       }
       refreshCompanionInfo();
     });

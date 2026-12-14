@@ -123,8 +123,11 @@ class ScrcpyService extends EventEmitter {
         for (const resolve of waiters) resolve({ code });
 
         // Restore the device whenever this process ends, unless a newer
-        // session has already started on the same device.
-        if (!this.process || this.deviceId !== procDevice) {
+        // session has already started on the same device. The
+        // `this.process === proc` arm is the natural-exit case (user closed
+        // the scrcpy window / phone unplugged): the process is still current
+        // here and stop() was never called, so without it stay-awake strands.
+        if (this.process === proc || !this.process || this.deviceId !== procDevice) {
           this.restoreDevice(procDevice);
         }
 

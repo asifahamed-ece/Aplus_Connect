@@ -93,7 +93,7 @@ class AdbService extends EventEmitter {
       // not enough either: marketName is probe 3, model is probe 1.
       const modelOk = model.status === 'fulfilled' && model.value;
       const marketOk = marketName.status === 'fulfilled' && marketName.value;
-      if (!modelOk && !marketOk && batteryRaw.status !== 'fulfilled') {
+      if (!modelOk && !marketOk && !(batteryRaw.status === 'fulfilled' && batteryRaw.value)) {
         throw new Error('device unreachable: model and battery probes failed');
       }
 
