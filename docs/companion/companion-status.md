@@ -1,6 +1,6 @@
 A+ CONNECT — COMPANION STATUS
 Reno 14 (CPH2737, ColorOS, Android 16) · Linux desktop
-Current as of the 1.1.5 release
+Current as of the 1.1.6 release
 
 ====================================================================
 WHAT THIS IS
