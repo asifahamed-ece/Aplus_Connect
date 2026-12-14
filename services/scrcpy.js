@@ -159,14 +159,18 @@ class ScrcpyService extends EventEmitter {
     if (!this.process) return { success: false, message: 'Not running' };
 
     this.stopping = true;
+    const process = this.process;
     try {
-      this.process.kill('SIGTERM');
-      // If the client ignores SIGTERM, make sure it cannot linger.
-      setTimeout(() => {
+      process.kill('SIGTERM');
+      // If the client ignores SIGTERM, make sure it cannot linger. The SIGKILL
+      // must fire before we drop our reference to the process, otherwise the
+      // process object is nulled and the kill never lands.
+      const timer = setTimeout(() => {
         try {
-          this.process?.kill('SIGKILL');
+          process.kill('SIGKILL');
         } catch {}
-      }, 2500).unref?.();
+      }, 2500);
+      if (typeof timer.unref === 'function') timer.unref();
     } catch {}
 
     this.isRunning = false;

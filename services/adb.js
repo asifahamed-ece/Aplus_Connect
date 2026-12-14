@@ -69,7 +69,9 @@ class AdbService extends EventEmitter {
       return devices;
     } catch (err) {
       console.error('Failed to list devices:', err);
-      return [];
+      // Never hide an adb failure as "no devices": a silent empty list looks
+      // exactly like the phone was unplugged, and the UI tears the session down.
+      throw err;
     }
   }
 
@@ -127,7 +129,9 @@ class AdbService extends EventEmitter {
       };
     } catch (err) {
       console.error('Error fetching device info:', err);
-      return { id: deviceId, model: 'OPPO Reno', battery: { level: 0, isCharging: false } };
+      // Never fabricate a device: returning "OPPO Reno · 0%" makes the UI
+      // believe a phone is present when adb cannot actually reach it.
+      throw err;
     }
   }
 
@@ -232,11 +236,11 @@ class AdbService extends EventEmitter {
   }
 
   stopPolling() {
+    this.isPolling = false;
     if (this.pollInterval) {
-      clearInterval(this.pollInterval);
+      clearTimeout(this.pollInterval);
       this.pollInterval = null;
     }
-    this.isPolling = false;
   }
 }
 

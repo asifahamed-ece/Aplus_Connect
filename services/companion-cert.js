@@ -46,6 +46,12 @@ function ensureCertificate(dir = DEFAULT_DIR) {
         // end of an RDN and "+" as a multi-valued RDN separator.
         '-subj', '/CN=APlusConnectCompanion',
       ], { stdio: 'ignore' });
+    // The private key must not be world-readable: the phone pins the fingerprint,
+    // and a readable key would let any local user impersonate this PC to a paired
+    // phone. 600 matches the secrecy of an SSH host key.
+    try { fs.chmodSync(keyPath, '600'); } catch (e) {
+      console.warn(`[companion-cert] could not set key.pem permissions: ${e.message}`);
+    }
     } catch (err) {
       throw new Error(
         `could not create the companion certificate: ${err.message}. ` +

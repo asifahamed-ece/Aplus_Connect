@@ -81,11 +81,16 @@ function saveArt(base64) {
   // the shell would lose the art until the next track change.
   const cacheRoot = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
   const dir = path.join(cacheRoot, 'aplus-connect', 'art');
-  fs.mkdirSync(dir, { recursive: true });
-  const hash = crypto.createHash('sha256').update(base64).digest('hex').slice(0, 16);
-  const file = path.join(dir, `${hash}.jpg`);
-  if (!fs.existsSync(file)) fs.writeFileSync(file, Buffer.from(base64, 'base64'));
-  return `file://${file}`;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const hash = crypto.createHash('sha256').update(base64).digest('hex').slice(0, 16);
+    const file = path.join(dir, `${hash}.jpg`);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, Buffer.from(base64, 'base64'));
+    return `file://${file}`;
+  } catch (e) {
+    console.error(`[mpris] could not cache artwork: ${e.message}`);
+    return null;
+  }
 }
 
 class RootInterface extends Interface {

@@ -25,6 +25,22 @@ if (!gotTheLock) {
   });
 }
 
+/** Surface silent failures instead of letting them take the app down tracelessly.
+ *
+ * After a crash-level event the main process is in an undefined state (dangling
+ * adb/scrcpy children, corrupted in-memory state, dropped IPC handlers), so we
+ * log and exit rather than keep running blind.
+ */
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err.stack || err.message);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason && reason.stack ? reason.stack : String(reason));
+  process.exit(1);
+});
+
 const AdbService = require('./services/adb');
 const ScrcpyService = require('./services/scrcpy');
 const FileTransferService = require('./services/file-transfer');
@@ -780,12 +796,16 @@ function setupIpcHandlers() {
   ipcMain.on('window:close', () => { if (mainWindow) mainWindow.close(); });
 
   // ADB Handlers
-  ipcMain.handle('adb:getDevices', async () => adb.getDevices());
+  ipcMain.handle('adb:getDevices', async () => {
+    try { return await adb.getDevices(); } catch (err) { console.error('adb:getDevices:', err.message); return []; }
+  });
   // The renderer can be reloaded (devtools, crash) while the main process
   // keeps the connection, so it asks for the current device instead of
   // waiting for an event that already happened.
   ipcMain.handle('adb:getConnectedDevice', async () => adb.connectedDevice);
-  ipcMain.handle('adb:getDeviceInfo', async (_, id) => adb.getDeviceInfo(id));
+  ipcMain.handle('adb:getDeviceInfo', async (_, id) => {
+    try { return await adb.getDeviceInfo(id); } catch (err) { console.error('adb:getDeviceInfo:', err.message); return null; }
+  });
   ipcMain.handle('adb:connectWifi', async (_, ip, port) => adb.connectWifi(ip, port));
   ipcMain.handle('adb:pairWifi', async (_, ip, port, code) => adb.pairWifi(ip, port, code));
   ipcMain.handle('adb:enableTcpip', async (_, id, port) => adb.enableTcpip(id, port));

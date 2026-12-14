@@ -98,6 +98,7 @@ class DesktopNotify extends EventEmitter {
       return true;
     } catch (e) {
       console.error(`[desktop-notify] no notification daemon: ${e.message}`);
+      this.starting = null; // a later call retries instead of reusing the failure
       return false;
     }
   }

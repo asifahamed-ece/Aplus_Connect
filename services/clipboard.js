@@ -236,8 +236,11 @@ class ClipboardSyncService extends EventEmitter {
       const value = clipboard.readText();
       const text = value && typeof value.then === 'function' ? await value : value;
       return typeof text === 'string' ? text : '';
-    } catch {
-      // No text on the clipboard (an image, or nothing at all).
+    } catch (err) {
+      // No text on the clipboard (an image, or nothing at all). Log the failure
+      // so a broken clipboard tool is visible in the console instead of
+      // silently handing the phone an empty paste.
+      console.error(`[clipboard] readClipboard (${this.backend}):`, err.message);
       return '';
     }
   }
@@ -455,7 +458,11 @@ class ClipboardSyncService extends EventEmitter {
       try {
         this.child.send({ cmd: 'set', text });
         sent = true;
-      } catch {}
+      } catch (err) {
+        // The bridge died between the check and the send: report it so a
+        // clipboard that never reaches the phone is not mistaken for success.
+        console.error('[clipboard] pushToPhone bridge send failed:', err.message);
+      }
     }
 
     if (sent) {

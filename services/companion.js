@@ -16,6 +16,20 @@ const DEFAULT_PORT = 24443;
 const PAIRING_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
+ * How long a previously-shown code stays valid after a refresh. The phone may
+ * have the old code on screen and be mid-pairing when the desktop rotates it,
+ * so honour it for a short grace window instead of stranding the user.
+ */
+const PAIRING_CODE_GRACE_MS = 2 * 60 * 1000;
+
+/**
+ * How close to expiry a code is allowed to get before it is rotated
+ * automatically. Below this, `ensureValidPairingCode` generates a new one so
+ * the phone is never handed a code that is about to die.
+ */
+const PAIRING_CODE_REFRESH_THRESHOLD_MS = 30 * 1000;
+
+/**
  * How long to wait for the phone's hash before giving up and just downloading.
  *
  * A phone that is busy hashing a large file, or an older build that does not
@@ -153,6 +167,12 @@ class CompanionService extends EventEmitter {
     this.pairedDevices = {};
     this.pairingCode = null;
     this.pairingCodeExpiresAt = 0;
+    /**
+     * The code rotated out by `ensureValidPairingCode`. It stays valid for a
+     * grace window so a phone mid-pairing with the old code is not stranded.
+     */
+    this.previousPairingCode = null;
+    this.previousPairingCodeExpiresAt = 0;
     // The same folder the ADB transport pulls into. Two transports saving the
     // same feature into two different places is how a user ends up unable to
     // find a file they just downloaded.
@@ -204,6 +224,42 @@ class CompanionService extends EventEmitter {
   generatePairingCode() {
     this.pairingCode = String(Math.floor(100000 + Math.random() * 900000));
     this.pairingCodeExpiresAt = Date.now() + PAIRING_CODE_TTL_MS;
+    this.previousPairingCode = null;
+    this.previousPairingCodeExpiresAt = 0;
+    this.emit('pairing-code-updated', {
+      code: this.pairingCode,
+      expiresAt: this.pairingCodeExpiresAt,
+    });
+    return this.pairingCode;
+  }
+
+  /**
+   * Make sure a usable pairing code exists, rotating it automatically when it
+   * is expired or within the refresh threshold.
+   *
+   * The phone pins nothing about the code itself (only the certificate
+   * fingerprint), so rotating it is safe: the phone types whatever is on
+   * screen, and a grace window keeps a recently-shown code valid mid-pairing.
+   *
+   * @param force - generate a new code even if the current one is still fresh
+   * @returns the current (possibly newly generated) pairing code
+   */
+  ensureValidPairingCode(force = false) {
+    const now = Date.now();
+    const stale = force
+      || !this.pairingCode
+      || now > this.pairingCodeExpiresAt
+      || this.pairingCodeExpiresAt - now < PAIRING_CODE_REFRESH_THRESHOLD_MS;
+
+    if (!stale) return this.pairingCode;
+
+    // Keep the outgoing code valid through the grace window so a phone already
+    // pairing with it is not stranded.
+    this.previousPairingCode = this.pairingCode;
+    this.previousPairingCodeExpiresAt = this.pairingCodeExpiresAt;
+
+    this.pairingCode = String(Math.floor(100000 + Math.random() * 900000));
+    this.pairingCodeExpiresAt = now + PAIRING_CODE_TTL_MS;
     this.emit('pairing-code-updated', {
       code: this.pairingCode,
       expiresAt: this.pairingCodeExpiresAt,
@@ -213,7 +269,17 @@ class CompanionService extends EventEmitter {
 
   isPairingCodeValid(code) {
     if (!code || typeof code !== 'string') return false;
-    return code === this.pairingCode && Date.now() <= this.pairingCodeExpiresAt;
+    if (code === this.pairingCode && Date.now() <= this.pairingCodeExpiresAt) return true;
+    // Grace window: a code rotated out by ensureValidPairingCode is still
+    // honoured for a short while so an in-flight pairing does not fail.
+    if (
+      code === this.previousPairingCode
+      && this.previousPairingCodeExpiresAt > 0
+      && Date.now() <= this.previousPairingCodeExpiresAt
+    ) {
+      return true;
+    }
+    return false;
   }
 
   loadPairedDevices() {
@@ -232,8 +298,10 @@ class CompanionService extends EventEmitter {
     try {
       fs.mkdirSync(path.dirname(PAIRED_DEVICES_FILE), { recursive: true });
       fs.writeFileSync(PAIRED_DEVICES_FILE, JSON.stringify(this.pairedDevices, null, 2), 'utf8');
+      return true;
     } catch (e) {
-      console.warn('[companion] could not save paired devices:', e.message);
+      console.error('[companion] could not save paired devices:', e.message);
+      return false;
     }
   }
 
@@ -262,8 +330,10 @@ class CompanionService extends EventEmitter {
         JSON.stringify({ enabled: this.enabled }, null, 2),
         'utf8'
       );
+      return true;
     } catch (e) {
-      console.warn('[companion] could not save the companion settings:', e.message);
+      console.error('[companion] could not save the companion settings:', e.message);
+      return false;
     }
   }
 
@@ -716,9 +786,34 @@ class CompanionService extends EventEmitter {
     let destDir;
     let targetPath;
     if (forViewing && this.previewCache) {
-      const reserved = this.previewCache.reserve(null, name);
-      targetPath = reserved.targetPath;
-      destDir = path.dirname(targetPath);
+      let reserved;
+      try {
+        reserved = this.previewCache.reserve(null, name);
+      } catch (e) {
+        // The preview cache is an optimisation, not a gate: if it cannot
+        // allocate a path, fall back to the normal destination so the preview
+        // still opens instead of the whole transfer dying.
+        console.error(`[companion] preview cache reserve failed: ${e.message}`);
+        reserved = null;
+      }
+      if (reserved) {
+        targetPath = reserved.targetPath;
+        destDir = path.dirname(targetPath);
+      } else {
+        destDir = this.destinationDir || path.join(os.homedir(), 'Downloads', 'A+Connect');
+        if (!fs.existsSync(destDir)) {
+          try { fs.mkdirSync(destDir, { recursive: true }); } catch {}
+        }
+        let safeName = path.basename(name || 'transfer').replace(/[\/\\:*?"<>|\x00-\x1f\x7f]/g, '_');
+        targetPath = path.join(destDir, safeName);
+        let counter = 1;
+        const ext = path.extname(safeName);
+        const base = path.basename(safeName, ext);
+        while (fs.existsSync(targetPath)) {
+          safeName = `${base} (${counter++})${ext}`;
+          targetPath = path.join(destDir, safeName);
+        }
+      }
     } else {
       destDir = this.destinationDir || path.join(os.homedir(), 'Downloads', 'A+Connect');
       if (!fs.existsSync(destDir)) {

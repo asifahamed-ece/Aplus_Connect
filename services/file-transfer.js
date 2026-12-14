@@ -92,7 +92,12 @@ class FileTransferService extends EventEmitter {
         if (code === 0) {
           // Trigger ColorOS media scanner so new files appear in Photos / File Manager immediately
           const targetPath = `${remoteDestDir.replace(/\/$/, '')}/${filename}`;
-          await this.triggerMediaScan(deviceId, targetPath).catch(() => {});
+          await this.triggerMediaScan(deviceId, targetPath).catch((err) => {
+            // A failed media scan must not fail the push itself: the file is
+            // already on the phone, it just won't be indexed until the next
+            // rescan. Log it so a silent "photo never shows up" is explainable.
+            console.error(`[file-transfer] media scan for ${filename} failed:`, err.message);
+          });
 
           // Deliberately no `cmd notification post` here: shell-owned
           // notifications show up as "Shell" and cannot carry a tap intent, so
