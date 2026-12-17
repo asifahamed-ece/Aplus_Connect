@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-2f7de1.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/asifahamed-ece/Aplus_Connect?label=release)](https://github.com/asifahamed-ece/Aplus_Connect/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20KDE-1793d1.svg)](#requirements)
-[![Electron](https://img.shields.io/badge/Electron-44-47848f.svg)](#requirements)
+[![Electron](https://img.shields.io/badge/Electron-45-47848f.svg)](#requirements)
 
 I wanted O+ Connect's features on my Linux PC — mirror your phone's screen,
 move files both ways, share the clipboard, and see notifications without
@@ -78,7 +78,7 @@ Configurable appearance themes, glass transparency adjustment, motion preference
 
 **System binaries on `PATH`:**
 
-- `electron` (44+)
+- `electron` (45+)
 - `adb` (android-tools) — for the ADB path
 - `scrcpy` 5.x — its server is pushed to the phone for the ADB path
 - `wl-paste` + `wl-copy` (Wayland) or `xclip` (X11)
