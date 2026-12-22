@@ -598,10 +598,12 @@ function computeProof(secret, deviceId, nonce) {
 }
 
 function verifyProof(secret, deviceId, nonce, proof) {
-  if (typeof proof !== 'string' || !proof) return false;
-  const expected = computeProof(secret, deviceId, nonce);
-  if (expected.length !== proof.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(proof, 'utf8'));
+  if (![deviceId, nonce, proof].every((v) => typeof v === 'string' && v)) return false;
+  const expected = Buffer.from(computeProof(secret, deviceId, nonce), 'utf8');
+  const offered = Buffer.from(proof, 'utf8');
+  // Bytes, not characters: timingSafeEqual throws when the buffers differ in
+  // length, and one non-ASCII character is several bytes.
+  return expected.length === offered.length && crypto.timingSafeEqual(expected, offered);
 }
 
 /**
