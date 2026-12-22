@@ -62,6 +62,7 @@ const FileTransferService = require('./services/file-transfer');
 const ClipboardSyncService = require('./services/clipboard');
 const NotificationService = require('./services/notifications');
 const CompanionService = require('./services/companion');
+const { endPairingWithWindow } = require('./services/pairing-window');
 const MirrorService = require('./services/mirror');
 const h264 = require('./services/h264');
 const { MprisService } = require('./services/mpris');
@@ -301,6 +302,7 @@ function createWindow() {
     }
   });
 
+  endPairingWithWindow(mainWindow, companion);
   mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
 
   mainWindow.on('close', (event) => {
@@ -522,20 +524,25 @@ function setupServiceEvents() {
 
   // A rotated pairing code must reach an open pairing dialog at once,
   // otherwise the QR on screen silently expires under the user.
-  companion.on('pairing-code-updated', () => {
+  companion.on('pairing-code-updated', ({ rotated }) => {
     // Snapshot once: pairingQrDataUrl() already encodes pairingInfo(), so
     // reuse that snapshot instead of re-reading (which could mix generations
     // if a second rotation lands mid-generation).
     const info = companion.pairingInfo();
     companion.pairingQrDataUrl()
       .then((dataUrl) => {
-        if (companion.pairingCode !== info.code) return; // superseded by a newer rotation
-        sendToRenderer('event:companion-pairing-code', { dataUrl, info });
+        if (companion.pairingCode !== info.code) return; // superseded, or pairing ended
+        sendToRenderer('event:companion-pairing-code', { dataUrl, info, rotated });
       })
       .catch((e) => {
         console.error('[main] could not refresh pairing QR:', e.message);
         sendToRenderer('event:toast', { message: 'Could not refresh the pairing QR — reopen the pairing dialog', kind: 'err' });
       });
+  });
+
+  // Pairing opened, closed, or was cancelled after too many wrong codes.
+  companion.on('pairing-state', (data) => {
+    sendToRenderer('event:companion-pairing-state', data);
   });
 
   companion.on('client-paired', (data) => {
@@ -942,13 +949,18 @@ function setupIpcHandlers() {
     sendToRenderer('event:companion-enabled', result);
     return result;
   });
-  ipcMain.handle('companion:qr', async () => {
-    try {
-      const dataUrl = await companion.pairingQrDataUrl();
-      return { success: true, dataUrl, info: companion.pairingInfo() };
-    } catch (err) {
-      return { success: false, message: err.message };
-    }
+  // The renderer opens pairing when it puts a code on screen and closes it when
+  // it takes the code away. The code itself travels as an event.
+  ipcMain.handle('companion:openPairing', async () => {
+    const onScreen = mainWindow && !mainWindow.isDestroyed()
+      && mainWindow.isVisible() && !mainWindow.isMinimized();
+    if (!onScreen) return { success: false };
+    companion.openPairing();
+    return { success: true };
+  });
+  ipcMain.handle('companion:closePairing', async () => {
+    companion.closePairing('user');
+    return { success: true };
   });
   ipcMain.handle('companion:sendFile', async (_, filePath) => {
     // sendFile returns the transfer id, so the row can be cancelled later.
@@ -994,21 +1006,6 @@ function setupIpcHandlers() {
   });
   ipcMain.handle('companion:stop', async () => {
     companion.stop();
-    return companion.getInfo();
-  });
-  ipcMain.handle('companion:setCode', async (_, code) => {
-    // A caller-supplied code becomes the current code with a fresh TTL and
-    // the outgoing code kept through the grace window. Anything else is a
-    // caller bug: reject loudly instead of silently rotating to a random
-    // code the caller never asked for.
-    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) {
-      throw new Error('pairing code must be a 6-digit string');
-    }
-    companion.previousPairingCode = companion.pairingCode;
-    companion.previousPairingCodeExpiresAt = Date.now() + 2 * 60 * 1000;
-    companion.pairingCode = code;
-    companion.pairingCodeExpiresAt = Date.now() + 5 * 60 * 1000;
-    companion.emit('pairing-code-updated', { code, expiresAt: companion.pairingCodeExpiresAt });
     return companion.getInfo();
   });
   ipcMain.handle('companion:setDestinationDir', async (_, dirPath) => {

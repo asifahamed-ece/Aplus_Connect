@@ -173,9 +173,11 @@ class MirrorService extends EventEmitter {
    * same shape - only what it does with the payload differs.
    */
   handleData(socket, chunk) {
+    // Nothing after a refusal is read: see refuse() in companion-handshake.
+    if (socket.refused) return;
     socket.buffer = Buffer.concat([socket.buffer, chunk]);
 
-    while (socket.buffer.length >= 4) {
+    while (!socket.refused && socket.buffer.length >= 4) {
       const length = socket.buffer.readUInt32BE(0);
       if (length < 1 || length > protocol.MAX_FRAME_BYTES) {
         this.log(`illegal frame length ${length}; closing the video socket`);

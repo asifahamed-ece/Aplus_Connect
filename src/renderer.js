@@ -15,6 +15,9 @@ const state = {
   history: { list: [], tab: 'sent' },
   // Whether the pairing QR is on screen. The one QR button follows it.
   qrVisible: false,
+  // Whether a pairing code is wanted on screen: mirrors what the desktop was
+  // last asked for, see syncPairing().
+  pairingWanted: false,
   notifications: [],
   unreadNotifications: 0,
   clipboard: [],
@@ -422,6 +425,8 @@ function showView(requested) {
   // No forced redirect any more (DESIGN.md §9): every page is reachable and
   // shows its own offline state with a "Connect a phone" action.
   state.view = name;
+  // Leaving the page takes its pairing code off the screen, which ends it.
+  if (name !== 'connect' && state.qrVisible) setQrVisible(false);
 
   for (const view of VIEWS) {
     const el = $(`view-${view}`);
@@ -1984,6 +1989,8 @@ function applyCompanionInfo(info) {
   // so the device cards can show them, and refreshed by the live event as the
   // phone republishes every minute.
   state.companionInfo = info;
+  // The sidebar shows this computer under the name the phone sees.
+  applyPcName(info.pcName);
 
   // A phone that went away takes its folder with it: forget what was listed,
   // so the next connection starts at the root instead of showing a stale
@@ -2011,7 +2018,6 @@ function applyCompanionInfo(info) {
 
   const pill = $('companion-pill');
   const detail = $('companion-detail');
-  const badge = $('companion-badge');
   const destEl = $('companion-dest-path');
   const pairBlock = $('pair-block');
   const keyboardPill = $('keyboard-pill');
@@ -2067,15 +2073,15 @@ function applyCompanionInfo(info) {
     setPill('Waiting for phone', 'connecting');
     // Nothing is paired yet: show the pairing code straight away, once. After
     // that the button is the user's: "Hide QR" keeps it hidden.
-    if (!state.qrAutoShown) {
+    // With a phone already paired this waits for a tap: that phone reconnects
+    // without a code, so there is no reason to accept one.
+    const nothingPaired = !info.pairedDevices?.length;
+    if (!state.qrAutoShown && nothingPaired && state.view === 'connect') {
       state.qrAutoShown = true;
       setQrVisible(true);
     }
     if (detail) {
       detail.textContent = `On — the phone can reach this computer at ${info.address}:${info.port}.`;
-    }
-    if (badge) {
-      badge.innerHTML = `Code: <strong id="companion-code">${escapeHtml(info.code || '—')}</strong>`;
     }
   } else {
     setPill('Offline', 'disconnected');
@@ -2100,21 +2106,11 @@ function setQrVisible(visible) {
     if (label) label.textContent = qrToggleLabel(state.qrVisible);
     button.setAttribute('aria-expanded', String(state.qrVisible));
   }
-  if (state.qrVisible) refreshPairingQr();
+  syncPairing();
 }
 
-async function toggleQr() {
-  if (state.qrVisible) {
-    setQrVisible(false);
-    return;
-  }
-  if (!window.api.getCompanionQr) return;
-  const result = await refreshPairingQr();
-  if (!result) {
-    toast('Could not create the pairing code', 'err');
-    return;
-  }
-  setQrVisible(true);
+function toggleQr() {
+  setQrVisible(!state.qrVisible);
 }
 
 async function loadClipboardHistory() {
@@ -2126,39 +2122,64 @@ async function loadClipboardHistory() {
   }
 }
 
+/** True while a pairing code belongs on screen: in the dialog or in the card. */
+function pairingOnScreen() {
+  return state.qrVisible || (!$('modal-device').hidden && !$('tab-qr').hidden);
+}
+
 /**
- * The pairing QR: shown in the "add a device" dialog and, when nothing is
- * connected yet, right in the clipboard panel.
- *
- * Top level, not nested in initNavigation(): applyCompanionInfo() calls it
- * when the desktop starts listening, and a nested function was out of its
- * reach (a ReferenceError that stopped the rest of that update).
+ * Tells the desktop whether a pairing code is on screen. It accepts a code only
+ * in between, so everything that shows or hides one ends up here.
  */
-function applyPairingQr(result) {
-  for (const id of ['pair-qr-image', 'companion-qr']) {
-    const image = $(id);
-    if (image) image.src = result.dataUrl;
-  }
-  const code = $('pair-qr-code');
-  if (code) code.textContent = result.info?.code || '------';
-  const badge = $('companion-code');
-  if (badge) badge.textContent = result.info?.code || '------';
-  applyPcName(result.info?.pcName);
-  for (const id of ['pair-qr-hint', 'companion-qr-hint']) {
-    const hint = $(id);
-    if (hint) hint.textContent = `${result.info?.pcName || 'This PC'} at ${result.info?.host}:${result.info?.port}`;
+function syncPairing() {
+  const wanted = pairingOnScreen();
+  if (wanted === state.pairingWanted) return;
+  state.pairingWanted = wanted;
+  if (wanted) {
+    requestPairingCode();
+  } else {
+    showPairingCode(null);
+    window.api.closePairing();
   }
 }
 
-async function refreshPairingQr() {
-  if (!window.api.getCompanionQr) return null;
-  try {
-    const result = await window.api.getCompanionQr();
-    if (!result || !result.success) return null;
-    applyPairingQr(result);
-    return result;
-  } catch {
-    return null;
+/** Asks for a new code. Only from something the user pressed or can see. */
+async function requestPairingCode() {
+  showPairingLocked(false);
+  showPairingCode(null);
+  const result = await window.api.openPairing().catch(() => null);
+  if (result?.success) return;
+  hidePairing();
+  toast('Could not create the pairing code', 'err');
+}
+
+/** Takes the code off the screen, wherever it is showing. */
+function hidePairing() {
+  if (!$('modal-device').hidden && !$('tab-qr').hidden) closeModal('modal-device');
+  setQrVisible(false);
+}
+
+/** Puts a code and its QR on both pairing surfaces, or clears them for null. */
+function showPairingCode(result) {
+  for (const id of ['pair-qr-image', 'companion-qr']) {
+    const image = $(id);
+    image.hidden = !result;
+    if (result) image.src = result.dataUrl;
+    else image.removeAttribute('src');
+  }
+  $('pair-qr-code').textContent = result ? result.info.code : '------';
+  $('companion-code').textContent = result ? result.info.code : '—';
+  for (const id of ['pair-qr-hint', 'companion-qr-hint']) {
+    $(id).textContent = result
+      ? `${result.info.pcName || 'This PC'} at ${result.info.host}:${result.info.port}`
+      : '';
+  }
+}
+
+/** Swaps the code for the "too many wrong codes" note, or back. */
+function showPairingLocked(locked) {
+  for (const id of ['pair-qr', 'companion-qr-card']) {
+    for (const el of $(id).children) el.hidden = el.matches('.pair-locked') !== locked;
   }
 }
 
@@ -2198,6 +2219,7 @@ function restoreModalFocus() {
 function closeModal(id) {
   $(id).hidden = true;
   restoreModalFocus();
+  syncPairing();
 }
 
 function closeAllModals() {
@@ -2205,6 +2227,7 @@ function closeAllModals() {
     el.hidden = true;
   });
   restoreModalFocus();
+  syncPairing();
 }
 
 // Tab stays inside the open dialog.
@@ -2256,13 +2279,19 @@ function initNavigation() {
     if (el) {
       el.addEventListener('click', () => {
         openModal('modal-device');
-        refreshPairingQr();
+        syncPairing();
+        // The dialog takes over from the card behind it, so that closing the
+        // dialog leaves no code on screen.
+        setQrVisible(false);
       });
     }
   }
 
   document.querySelectorAll('[data-close-modal]').forEach((el) => {
     el.addEventListener('click', closeAllModals);
+  });
+  document.querySelectorAll('[data-new-pairing-code]').forEach((el) => {
+    el.addEventListener('click', requestPairingCode);
   });
 
   document.addEventListener('keydown', (e) => {
@@ -2527,6 +2556,7 @@ function initPairing() {
     $('tab-qr').hidden = tab.dataset.tab !== 'qr';
     $('tab-wireless').hidden = tab.dataset.tab !== 'wireless';
     $('tab-usb').hidden = tab.dataset.tab !== 'usb';
+    syncPairing();
     if (focus) tab.focus();
   };
   tabs.forEach((tab, index) => {
@@ -3058,22 +3088,24 @@ function initClipboard() {
   if (window.api.onCompanionDisconnected) {
     window.api.onCompanionDisconnected(() => refreshCompanionInfo());
   }
-  // A rotated pairing code pushes a fresh QR: an open pairing dialog must
-  // never keep showing the expired code (finding 2, Batch 2 review HIGH-1).
+  // Every code arrives here: the one just asked for, and its replacement when
+  // it gets old, so an open pairing dialog never shows an expired code.
   if (window.api.onCompanionPairingCode) {
     window.api.onCompanionPairingCode((d) => {
-      if (d && d.dataUrl && d.info) {
-        applyPairingQr(d);
-        // Codes rotate every ~4.5 minutes whether or not anyone is looking.
-        // Only toast when a pairing surface is actually on screen; the QR
-        // itself stays fresh either way via applyPairingQr() above.
-        const modal = $('modal-device');
-        const qrTab = $('tab-qr');
-        const pairingVisible = state.qrVisible
-          || !!(modal && !modal.hidden && qrTab && !qrTab.hidden);
-        if (pairingVisible) toast('Pairing code refreshed — use the new QR/code');
+      if (!state.pairingWanted) return;
+      showPairingCode(d);
+      if (d.rotated) toast('Pairing code refreshed — use the new QR/code');
+    });
+  }
+  if (window.api.onCompanionPairingState) {
+    window.api.onCompanionPairingState(({ state: pairing, reason }) => {
+      if (pairing === 'locked') {
+        showPairingCode(null);
+        showPairingLocked(true);
+      } else if (pairing === 'closed' && reason !== 'user') {
+        // The desktop ended it: a phone paired, or the window was hidden.
+        hidePairing();
       }
-      refreshCompanionInfo();
     });
   }
   // The phone republishes its vitals every minute. Merge them into the stored
@@ -3148,8 +3180,6 @@ function init() {
   renderNotifications();
   renderClipboard();
   refreshClipboardStatus();
-  // The pairing info carries this computer's name for the sidebar.
-  refreshPairingQr();
 
   // Connect is the home page; with nothing connected it shows pairing.
   showView('connect');

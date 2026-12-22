@@ -29,6 +29,15 @@ const PAIRING_CODE_GRACE_MS = 2 * 60 * 1000;
  */
 const PAIRING_CODE_REFRESH_THRESHOLD_MS = 30 * 1000;
 
+/** Wrong codes, over all connections, before the code is cancelled. */
+const MAX_WRONG_PAIRING_CODES = 5;
+
+/**
+ * The largest frame accepted before the hello is. A hello is a few short
+ * strings - well under 1 KiB - so a stranger gets no two-megabyte buffer.
+ */
+const MAX_HELLO_FRAME_BYTES = 16 * 1024;
+
 /**
  * How long to wait for the phone's hash before giving up and just downloading.
  *
@@ -165,6 +174,13 @@ class CompanionService extends EventEmitter {
     this.status = 'stopped';
     this.lastSentHash = null;
     this.pairedDevices = {};
+    /**
+     * 'closed' until the user has a code on screen ('open'); 'locked' once too
+     * many wrong codes cancelled it. A code is accepted only while 'open'.
+     */
+    this.pairingState = 'closed';
+    this.wrongPairingCodes = 0;
+    this.pairingTimer = null;
     this.pairingCode = null;
     this.pairingCodeExpiresAt = 0;
     /**
@@ -219,68 +235,110 @@ class CompanionService extends EventEmitter {
 
     this.loadSettings();
     this.loadPairedDevices();
-    this.generatePairingCode();
-  }
-
-  generatePairingCode() {
-    this.pairingCode = String(Math.floor(100000 + Math.random() * 900000));
-    this.pairingCodeExpiresAt = Date.now() + PAIRING_CODE_TTL_MS;
-    this.previousPairingCode = null;
-    this.previousPairingCodeExpiresAt = 0;
-    this.emit('pairing-code-updated', {
-      code: this.pairingCode,
-      expiresAt: this.pairingCodeExpiresAt,
-    });
-    return this.pairingCode;
   }
 
   /**
-   * Make sure a usable pairing code exists, rotating it automatically when it
-   * is expired or within the refresh threshold.
+   * Opens pairing with a brand new code and a clean slate of attempts.
+   *
+   * Only ever called because the user asked for a code: nothing else may bring
+   * one back, or the limit on wrong guesses would mean nothing.
+   */
+  openPairing() {
+    this.previousPairingCode = null;
+    this.previousPairingCodeExpiresAt = 0;
+    this.wrongPairingCodes = 0;
+    this.setPairingState('open');
+    this.issuePairingCode(false);
+
+    // The code on screen has to stay a working one while the user looks at it.
+    clearInterval(this.pairingTimer);
+    this.pairingTimer = setInterval(
+      () => this.ensureValidPairingCode(),
+      PAIRING_CODE_REFRESH_THRESHOLD_MS / 2
+    );
+    if (this.pairingTimer.unref) this.pairingTimer.unref();
+    return this.pairingCode;
+  }
+
+  /** Ends pairing: no code is accepted until openPairing() is called again. */
+  closePairing(reason = 'user') {
+    this.dropPairingCode();
+    this.setPairingState('closed', reason);
+  }
+
+  /**
+   * A phone offered a code that is not the one on screen.
+   *
+   * Counted for the whole time pairing is open, across every connection and
+   * every rotation of the code: a guesser who redials is still one guesser.
+   */
+  wrongPairingCode() {
+    if (this.pairingState !== 'open') return;
+    this.wrongPairingCodes += 1;
+    if (this.wrongPairingCodes < MAX_WRONG_PAIRING_CODES) return;
+    log('too many wrong pairing codes: the code is cancelled');
+    this.dropPairingCode();
+    this.setPairingState('locked', 'too-many-attempts');
+  }
+
+  dropPairingCode() {
+    clearInterval(this.pairingTimer);
+    this.pairingTimer = null;
+    this.pairingCode = null;
+    this.pairingCodeExpiresAt = 0;
+    this.previousPairingCode = null;
+    this.previousPairingCodeExpiresAt = 0;
+  }
+
+  setPairingState(state, reason = null) {
+    if (this.pairingState === state) return;
+    this.pairingState = state;
+    this.emit('pairing-state', { state, reason });
+  }
+
+  issuePairingCode(rotated) {
+    this.pairingCode = String(crypto.randomInt(100000, 1000000));
+    this.pairingCodeExpiresAt = Date.now() + PAIRING_CODE_TTL_MS;
+    this.emit('pairing-code-updated', {
+      code: this.pairingCode,
+      expiresAt: this.pairingCodeExpiresAt,
+      rotated,
+    });
+  }
+
+  /**
+   * While pairing is open, rotates a code that is expired or about to be.
    *
    * The phone pins nothing about the code itself (only the certificate
    * fingerprint), so rotating it is safe: the phone types whatever is on
    * screen, and a grace window keeps a recently-shown code valid mid-pairing.
    *
    * @param force - generate a new code even if the current one is still fresh
-   * @returns the current (possibly newly generated) pairing code
+   * @returns the current code, or null when pairing is not open
    */
   ensureValidPairingCode(force = false) {
+    if (this.pairingState !== 'open') return null;
+
     const now = Date.now();
     const stale = force
-      || !this.pairingCode
-      || now > this.pairingCodeExpiresAt
       || this.pairingCodeExpiresAt - now < PAIRING_CODE_REFRESH_THRESHOLD_MS;
-
     if (!stale) return this.pairingCode;
 
     // Keep the outgoing code valid through the grace window so a phone already
     // pairing with it is not stranded.
     this.previousPairingCode = this.pairingCode;
     this.previousPairingCodeExpiresAt = now + PAIRING_CODE_GRACE_MS;
-
-    this.pairingCode = String(Math.floor(100000 + Math.random() * 900000));
-    this.pairingCodeExpiresAt = now + PAIRING_CODE_TTL_MS;
-    this.emit('pairing-code-updated', {
-      code: this.pairingCode,
-      expiresAt: this.pairingCodeExpiresAt,
-    });
+    this.issuePairingCode(true);
     return this.pairingCode;
   }
 
   isPairingCodeValid(code) {
+    if (this.pairingState !== 'open') return false;
     if (!code || typeof code !== 'string') return false;
     if (code === this.pairingCode && Date.now() <= this.pairingCodeExpiresAt) return true;
     // Grace window: a code rotated out by ensureValidPairingCode is still
     // honoured for a short while so an in-flight pairing does not fail.
-    if (
-      code === this.previousPairingCode
-      && this.previousPairingCodeExpiresAt > 0
-      && Date.now() <= this.previousPairingCodeExpiresAt
-    ) {
-      return true;
-    }
-    return false;
+    return code === this.previousPairingCode && Date.now() <= this.previousPairingCodeExpiresAt;
   }
 
   loadPairedDevices() {
@@ -473,10 +531,9 @@ class CompanionService extends EventEmitter {
       this.emit('listening', {
         port: this.port,
         address: this.localAddress(),
-        code: this.ensureValidPairingCode(),
         fingerprint: this.fingerprint,
       });
-      this.emit('status', { status: 'listening', detail: `Code: ${this.pairingCode}` });
+      this.emit('status', { status: 'listening', detail: null });
     });
   }
 
@@ -524,6 +581,7 @@ class CompanionService extends EventEmitter {
   }
 
   stop() {
+    this.closePairing('stopped');
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -613,6 +671,8 @@ class CompanionService extends EventEmitter {
     // two or three sessions for one device and sent every broadcast once per
     // session. Keep only the newest.
     this.retireOlderSessions(device.deviceId, socket);
+    // A code is for one phone: the next one needs the user to ask again.
+    if (device.isNew) this.closePairing('paired');
     this.emit('client-paired', device);
   }
 
@@ -663,12 +723,21 @@ class CompanionService extends EventEmitter {
   }
 
   handleData(socket, chunk) {
+    // A refused phone may have more hellos queued up: none of them count.
+    if (socket.refused) return;
     socket.lastSeen = Date.now();
     socket.buffer = Buffer.concat([socket.buffer, chunk]);
 
-    for (;;) {
+    while (!socket.refused) {
       if (socket.buffer.length < 4) return;
       const length = socket.buffer.readInt32BE(0);
+      // Checked on the header alone, before anything is buffered for it.
+      const limit = socket.handshakeDone ? protocol.MAX_FRAME_BYTES : MAX_HELLO_FRAME_BYTES;
+      if (length < 1 || length > limit) {
+        console.log(`[companion] illegal frame length ${length} from ${socket.clientIp}`);
+        socket.destroy();
+        return;
+      }
       if (socket.buffer.length < 4 + length) return;
 
       const frame = socket.buffer.subarray(0, 4 + length);
@@ -1448,7 +1517,7 @@ class CompanionService extends EventEmitter {
       });
     } else if (this.server) {
       this.status = 'listening';
-      this.emit('status', { status: 'listening', detail: `Code: ${this.ensureValidPairingCode()}` });
+      this.emit('status', { status: 'listening', detail: null });
     } else {
       this.status = 'stopped';
       this.emit('status', { status: 'stopped', detail: null });
@@ -1467,13 +1536,14 @@ class CompanionService extends EventEmitter {
 
   /** Everything the phone needs to pair, in one object. */
   pairingInfo() {
-    // Single source for QR and info: never hand out an expired code.
+    // Single source for QR and info: never hand out an expired code. There is
+    // none at all ('') unless pairing is open.
     this.ensureValidPairingCode();
     return protocol.buildPairingPayload({
       pcName: this.pcName || 'This PC',
       host: this.localAddress(),
       port: this.port,
-      code: this.pairingCode,
+      code: this.pairingCode || '',
       fingerprint: this.fingerprint || '',
       pcId: this.pcId,
     });
@@ -1499,8 +1569,11 @@ class CompanionService extends EventEmitter {
     this.ensureValidPairingCode();
     return {
       status: this.status,
+      pcName: this.pcName,
       port: this.port,
+      // Null unless pairing is open; `pairing` says why.
       code: this.pairingCode,
+      pairing: this.pairingState,
       codeExpiresAt: this.pairingCodeExpiresAt,
       fingerprint: this.fingerprint,
       address: this.localAddress(),
