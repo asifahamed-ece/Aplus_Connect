@@ -2,8 +2,11 @@ package com.aplusconnect.companion.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.aplusconnect.companion.net.AfterFailure
 import com.aplusconnect.companion.net.CompanionClient
+import com.aplusconnect.companion.net.Dial
 import com.aplusconnect.companion.protocol.Pairing
+import com.aplusconnect.companion.protocol.Protocol
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -114,43 +117,68 @@ class CompanionSettings(context: Context) {
      * arrived, and it only learns a new one when it is sent with a valid code.
      */
     fun requestPairing(code: String) {
+        offered = null
         prefs.edit()
             .putString(KEY_CODE, code)
             .putBoolean(KEY_PAIRING_REQUESTED, code.isNotEmpty())
             .apply()
     }
 
-    /** The secret to prove when dialling; empty means pair with the code. */
-    val dialSecret: String
-        get() = if (prefs.getBoolean(KEY_PAIRING_REQUESTED, false)) "" else sharedSecret
-
-    /** The computer accepted the pairing made with [code]. */
-    fun secretAccepted(secret: String, code: String) {
-        sharedSecret = secret
-        endPairingRequest(code)
+    /**
+     * What to dial with, or null when only the user can go on, by pairing.
+     *
+     * A code goes out only for the pairing the user asked for. Until that has
+     * an answer the same new secret is offered on every attempt: if the
+     * computer did accept it and the answer was lost, it recognises the secret
+     * although the code is used up by then.
+     */
+    fun nextDial(): Dial? {
+        if (prefs.getBoolean(KEY_PAIRING_REQUESTED, false)) {
+            val code = pairingCode
+            val offer = offered?.takeIf { it.code == code }
+                ?: Dial(newSecret(), code, offers = true).also { offered = it }
+            return offer
+        }
+        return sharedSecret.takeIf { it.isNotEmpty() }?.let { Dial(it, code = "", offers = false) }
     }
 
-    /**
-     * A dial ended. A refusal changes what the next one does; a dropped link
-     * changes nothing, so a pairing that got no answer is tried again.
-     *
-     * @param usedSecret the [dialSecret] that dial was made with.
-     */
-    fun dialFailed(usedSecret: String, usedCode: String, reason: String) {
-        if (usedSecret.isEmpty()) {
-            if (reason.startsWith(CompanionClient.REASON_REFUSED)) endPairingRequest(usedCode)
-            return
+    /** The computer accepted the pairing made with [dial]. */
+    fun pairingAccepted(dial: Dial) {
+        sharedSecret = dial.secret
+        endPairingRequest(dial)
+    }
+
+    /** A dial ended: updates what the phone remembers, and says what is next. */
+    fun dialFailed(dial: Dial, reason: String): AfterFailure {
+        val refused = reason.startsWith(CompanionClient.REASON_REFUSED)
+        if (dial.offers) {
+            // No answer leaves the request standing, so it is tried again.
+            if (!refused) return AfterFailure.Retry
+            endPairingRequest(dial)
+            return if (sharedSecret.isEmpty()) AfterFailure.CodeRefused else AfterFailure.RetryOldPairing
         }
-        val unproven = listOf("auth-failed", "fingerprint", "cert").any { reason.contains(it) }
-        // The computer does not know this phone any more: forget the secret so
-        // the next attempt pairs with the code. Only the one it refused, though;
-        // a newer pairing may have replaced it since.
-        if (unproven && sharedSecret == usedSecret) prefs.edit().remove(KEY_SECRET).apply()
+        if (listOf("auth-failed", "fingerprint", "cert").any { reason.contains(it) }) {
+            // The computer does not accept this secret any more. Only the one
+            // it refused is forgotten; a newer pairing may have replaced it.
+            if (sharedSecret == dial.secret) prefs.edit().remove(KEY_SECRET).apply()
+            return AfterFailure.NotRecognised
+        }
+        // Said to a phone the computer has no record of. The secret stays: this
+        // alone is no proof that it is worthless.
+        if (refused && reason.contains(Protocol.REASON_BAD_CODE)) return AfterFailure.NotRecognised
+        return AfterFailure.Retry
     }
 
     /** Unless the user has entered another code since. */
-    private fun endPairingRequest(code: String) {
-        if (pairingCode == code) prefs.edit().remove(KEY_PAIRING_REQUESTED).apply()
+    private fun endPairingRequest(dial: Dial) {
+        if (pairingCode != dial.code) return
+        offered = null
+        prefs.edit().remove(KEY_PAIRING_REQUESTED).apply()
+    }
+
+    private fun newSecret(): String {
+        val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        return java.util.Base64.getEncoder().encodeToString(bytes)
     }
 
     /** The paired computer, or null when this phone is not paired yet. */
@@ -182,6 +210,7 @@ class CompanionSettings(context: Context) {
      * waits for a new QR code instead of pairing itself again.
      */
     fun forget() {
+        offered = null
         prefs.edit()
             .remove(KEY_PC_ID)
             .remove(KEY_FINGERPRINT)
@@ -251,6 +280,14 @@ class CompanionSettings(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC, value).apply()
 
     companion object {
+        /**
+         * The new secret of a pairing that has no answer yet. In memory only:
+         * it is saved once the computer accepts it. Shared, because the
+         * activity and the service each have their own CompanionSettings.
+         */
+        @Volatile
+        private var offered: Dial? = null
+
         private const val KEY_HOST = "host"
         private const val KEY_ENABLED = "enabled"
         private const val KEY_PORT = "port"

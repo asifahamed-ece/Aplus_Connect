@@ -2,9 +2,12 @@ package com.aplusconnect.companion.data
 
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import com.aplusconnect.companion.net.AfterFailure
 import com.aplusconnect.companion.net.CompanionClient
+import com.aplusconnect.companion.net.Dial
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,75 +25,107 @@ class PairingSettingsTest {
     private val refusedCode = "${CompanionClient.REASON_REFUSED}: bad-code"
     private val refusedProof = "${CompanionClient.REASON_REFUSED}: auth-failed"
 
-    private fun pairedWith(secret: String) {
+    private fun dial() = settings.nextDial()!!
+
+    /** Pairs with [code] and returns the secret agreed on. */
+    private fun pair(code: String = "111111"): String {
+        settings.requestPairing(code)
+        val dial = dial()
+        settings.pairingAccepted(dial)
+        return dial.secret
+    }
+
+    @Test
+    fun `a new secret is saved only once accepted`() {
         settings.requestPairing("111111")
-        settings.secretAccepted(secret, "111111")
+        val dial = dial()
+        assertTrue(dial.offers)
+        assertEquals(32, java.util.Base64.getDecoder().decode(dial.secret).size)
+        assertEquals("", settings.sharedSecret)
+
+        settings.pairingAccepted(dial)
+        assertEquals(dial.secret, settings.sharedSecret)
     }
 
     @Test
-    fun `an accepted secret is the one every later dial proves`() {
-        pairedWith("first")
-        assertEquals("first", settings.sharedSecret)
-        assertEquals("first", settings.dialSecret)
+    fun `a used code is never sent again`() {
+        val secret = pair("111111")
+        // An ordinary drop: dial again, proving the secret, without the code.
+        assertEquals(Dial(secret, code = "", offers = false), dial())
+        assertEquals(AfterFailure.Retry, settings.dialFailed(dial(), "Connection reset"))
+        assertEquals(Dial(secret, code = "", offers = false), dial())
     }
 
     @Test
-    fun `a new code asks for a new secret and keeps the old one meanwhile`() {
-        pairedWith("first")
+    fun `a refused first pairing waits for the user`() {
+        // The computer cancels its code after five wrong ones.
+        settings.requestPairing("999999")
+        val next = settings.dialFailed(dial(), refusedCode)
+
+        assertEquals(AfterFailure.CodeRefused, next)
+        assertFalse(next.redials)
+        assertNull("the refused code would go out again", settings.nextDial())
+
         settings.requestPairing("222222")
-
-        assertEquals("a fresh pairing must send a new secret", "", settings.dialSecret)
-        assertEquals("first", settings.sharedSecret)
+        assertEquals("222222", dial().code)
     }
 
     @Test
     fun `a refused new code goes back to the working secret`() {
-        pairedWith("first")
+        val secret = pair()
         // The computer says auth-failed, not bad-code, to a phone it knows.
         for (reason in listOf(refusedCode, refusedProof)) {
             settings.requestPairing("999999")
-            settings.dialFailed(usedSecret = "", usedCode = "999999", reason = reason)
-            assertEquals("first", settings.dialSecret)
+            assertTrue("a pairing must offer a new secret", dial().offers)
+            assertEquals("the old one stays meanwhile", secret, settings.sharedSecret)
+
+            assertTrue(settings.dialFailed(dial(), reason).redials)
+            assertEquals(Dial(secret, code = "", offers = false), dial())
         }
     }
 
     @Test
-    fun `a dropped pairing is tried again with the code`() {
-        // The computer may have accepted and stored a secret the phone never
-        // got to keep. Only another round with the code can agree on one.
-        pairedWith("first")
+    fun `a pairing without an answer offers the same secret again`() {
+        // The computer may have accepted it, which uses up the code: then only
+        // this very secret still identifies the phone.
         settings.requestPairing("222222")
-        settings.dialFailed(usedSecret = "", usedCode = "222222", reason = "Connection reset")
-        assertEquals("", settings.dialSecret)
+        val first = dial()
+        assertEquals(AfterFailure.Retry, settings.dialFailed(first, "Connection reset"))
+        assertEquals(first, dial())
 
-        settings.secretAccepted("second", "222222")
-        assertEquals("second", settings.dialSecret)
+        settings.requestPairing("222222")
+        assertNotEquals("a pairing the user starts over is a new one", first.secret, dial().secret)
     }
 
     @Test
-    fun `bad-code does not cost the phone its secret`() {
-        pairedWith("first")
-        settings.dialFailed(usedSecret = "first", usedCode = "111111", reason = refusedCode)
-        assertEquals("first", settings.sharedSecret)
+    fun `bad-code to a paired phone keeps the secret but waits`() {
+        val secret = pair()
+        val next = settings.dialFailed(dial(), refusedCode)
+        assertEquals(AfterFailure.NotRecognised, next)
+        assertFalse(next.redials)
+        assertEquals(secret, settings.sharedSecret)
     }
 
     @Test
     fun `a refused proof forgets the secret that was refused, and no other`() {
-        pairedWith("second")
-        settings.dialFailed(usedSecret = "first", usedCode = "000000", reason = refusedProof)
-        assertEquals("a late refusal of an older secret", "second", settings.sharedSecret)
+        pair("111111")
+        val old = dial()
+        val newer = pair("222222")
+        settings.dialFailed(old, refusedProof)
+        assertEquals("a late refusal of an older secret", newer, settings.sharedSecret)
 
-        settings.dialFailed(usedSecret = "second", usedCode = "111111", reason = refusedProof)
+        assertFalse(settings.dialFailed(dial(), refusedProof).redials)
         assertEquals("", settings.sharedSecret)
+        assertNull("the used code would go out again", settings.nextDial())
     }
 
     @Test
     fun `a refusal of the previous code leaves the new request alone`() {
-        pairedWith("first")
         settings.requestPairing("222222")
+        val old = dial()
         settings.requestPairing("333333")
-        settings.dialFailed(usedSecret = "", usedCode = "222222", reason = refusedCode)
-        assertEquals("", settings.dialSecret)
+        settings.dialFailed(old, refusedCode)
+        assertEquals("333333", dial().code)
     }
 
     @Test
@@ -99,7 +134,7 @@ class PairingSettingsTest {
         settings.pcName = "laptop"
         settings.deviceId = "phone-1"
         settings.remember("pc-1", "AB")
-        pairedWith("first")
+        pair()
         settings.requestPairing("222222")
 
         settings.forget()
@@ -111,9 +146,7 @@ class PairingSettingsTest {
         assertEquals("Computer", settings.pcName)
         assertFalse(settings.isPaired)
         assertTrue("the phone is still the same phone", settings.deviceId == "phone-1")
-
-        settings.requestPairing("333333")
-        assertEquals("", settings.dialSecret)
+        assertNull(settings.nextDial())
     }
 
     /** SharedPreferences in memory: the android.jar here has no real one. */

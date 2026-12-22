@@ -46,6 +46,15 @@ class OffSwitchGuardTest {
         )
     }
 
+    /** PairingSettingsTest proves which refusals wait; this keeps them waiting. */
+    @Test
+    fun `a refused pairing is not redialled, and a phone with nothing to offer does not dial`() {
+        val dial = body("private fun dial()")
+        assertTrue(dial.contains("if (next.redials) scheduleReconnect()"))
+        val nothing = dial.indexOf("if (dial == null)")
+        assertTrue(nothing in 0 until dial.indexOf("CompanionClient("))
+    }
+
     @Test
     fun `switching off and being destroyed share one teardown that stops everything`() {
         assertTrue(body("private fun goDormant()").contains("shutDown("))

@@ -57,6 +57,7 @@ import com.aplusconnect.companion.ui.components.GhostButton
 import com.aplusconnect.companion.ui.components.HairlineDivider
 import com.aplusconnect.companion.ui.components.PrimaryButton
 import com.aplusconnect.companion.ui.components.SectionHeader
+import com.aplusconnect.companion.net.AfterFailure
 import com.aplusconnect.companion.ui.components.StatTile
 import com.aplusconnect.companion.ui.components.StatusPill
 import com.aplusconnect.companion.ui.components.SwitchRow
@@ -219,7 +220,8 @@ private fun Hero(ui: ConnectUi, actions: ConnectActions) {
 }
 
 private fun transportLine(ui: ConnectUi): String = when (ui.phase) {
-    ConnectionPhase.NotPaired -> "Scan the QR code shown in A+ Connect on your computer."
+    ConnectionPhase.NotPaired -> if (AfterFailure.needsPairing(ui.statusDetail)) ui.statusDetail
+    else "Scan the QR code shown in A+ Connect on your computer."
     ConnectionPhase.Off -> "Phone connection is off."
     else -> ui.statusDetail
 }

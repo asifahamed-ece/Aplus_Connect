@@ -41,8 +41,10 @@ class CompanionClient(
     private val onReady: () -> Unit,
     private val onClosed: (String) -> Unit,
     private val onClipboardReceived: (String) -> Unit = {},
-    /** The secret made for this pairing, once the computer has accepted it. */
-    private val onSecretAccepted: (String) -> Unit = {},
+    /** Whether [sharedSecret] is new to the computer, and sent to pair with. */
+    private val offerSecret: Boolean = false,
+    /** The computer accepted the secret it was offered. */
+    private val onSecretAccepted: () -> Unit = {},
     private val onFileStart: (id: String, name: String, size: Long, mime: String) -> Unit = { _, _, _, _ -> },
     private val onFileChunk: (id: String, index: Int, bytes: ByteArray) -> Unit = { _, _, _ -> },
     private val onFileDone: (id: String) -> Unit = { },
@@ -369,33 +371,19 @@ class CompanionClient(
             // only the default keyboard may read the clipboard in the
             // background, so the desktop can say so instead of looking broken.
             //
-            // A new secret stays here until the computer accepts it: one it
-            // refused, or never answered for, is a secret it does not have.
-            val newSecret = if (sharedSecret.isEmpty()) {
-                ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
-            } else {
-                null
-            }
-            val hello = if (newSecret != null) {
-                Handshake.buildHello(
-                    deviceId = deviceId,
-                    deviceName = deviceName,
-                    code = code,
-                    nonce = nonce,
-                    secret = newSecret,
-                    clipboardAccess = clipboardAccess,
-                )
-            } else {
-                val secretBytes = java.util.Base64.getDecoder().decode(sharedSecret)
-                Handshake.buildHello(
-                    deviceId = deviceId,
-                    deviceName = deviceName,
-                    code = code,
-                    nonce = nonce,
-                    proof = Handshake.proofFor(secretBytes, deviceId, nonce),
-                    clipboardAccess = clipboardAccess,
-                )
-            }
+            // The proof goes along with a new secret too. If the computer
+            // accepted the pairing on an earlier attempt whose answer was
+            // lost, the code is used up, and the proof is what it recognises.
+            val secretBytes = java.util.Base64.getDecoder().decode(sharedSecret)
+            val hello = Handshake.buildHello(
+                deviceId = deviceId,
+                deviceName = deviceName,
+                code = code,
+                nonce = nonce,
+                secret = if (offerSecret) secretBytes else null,
+                proof = Handshake.proofFor(secretBytes, deviceId, nonce),
+                clipboardAccess = clipboardAccess,
+            )
             val stream = output!!
             stream.write(FrameCodec.encode(hello))
             stream.flush()
@@ -414,9 +402,7 @@ class CompanionClient(
                         return
                     }
                     Log.i(TAG, "paired with ${result.pcId}")
-                    if (newSecret != null) {
-                        onSecretAccepted(java.util.Base64.getEncoder().encodeToString(newSecret))
-                    }
+                    if (offerSecret) onSecretAccepted()
                     onPaired(result.pcId, result.fingerprint, result.pcName)
                     ready = true
                     onReady()

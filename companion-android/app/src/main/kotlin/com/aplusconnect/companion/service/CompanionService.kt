@@ -30,6 +30,7 @@ import com.aplusconnect.companion.file.FileHash
 import com.aplusconnect.companion.file.PhoneFileBrowser
 import com.aplusconnect.companion.file.StorageSearch
 import com.aplusconnect.companion.mirror.ScreenMirror
+import com.aplusconnect.companion.net.AfterFailure
 import com.aplusconnect.companion.net.CompanionClient
 import com.aplusconnect.companion.net.DownloadDestination
 import com.aplusconnect.companion.net.IncomingFile
@@ -481,6 +482,15 @@ class CompanionService : Service() {
             return
         }
 
+        val dial = settings.nextDial()
+        if (dial == null) {
+            Log.i(TAG, "not dialling: the phone has to be paired first")
+            // Keep the more exact reason when a refusal has just given one.
+            if (!AfterFailure.needsPairing(Status.state)) Status.state = AfterFailure.NotRecognised.status
+            updateNotification(Status.state)
+            return
+        }
+
         Status.state = "Connecting to $host…"
 
         val oldClient = client
@@ -497,9 +507,6 @@ class CompanionService : Service() {
             systemName?.ifEmpty { null } ?: android.os.Build.MODEL
         }
 
-        val dialSecret = settings.dialSecret
-        val dialCode = settings.pairingCode
-
         var thisClient: CompanionClient? = null
         thisClient = CompanionClient(
             host = host,
@@ -508,13 +515,14 @@ class CompanionService : Service() {
                 UUID.randomUUID().toString().also { settings.deviceId = it }
             },
             deviceName = resolvedName,
-            code = dialCode,
+            code = dial.code,
             pairing = settings.pairing,
-            sharedSecret = dialSecret,
+            sharedSecret = dial.secret,
+            offerSecret = dial.offers,
             clipboardAccess = isDefaultKeyboard(),
-            onSecretAccepted = { secret ->
+            onSecretAccepted = {
                 gate.whileOpen {
-                    if (client === thisClient) settings.secretAccepted(secret, dialCode)
+                    if (client === thisClient) settings.pairingAccepted(dial)
                 }
             },
             onFileStart = { id, name, size, mime ->
@@ -641,7 +649,7 @@ class CompanionService : Service() {
                 }
             },
             onClosed = { reason ->
-                settings.dialFailed(dialSecret, dialCode, reason)
+                val next = settings.dialFailed(dial, reason)
                 gate.whileOpen {
                     if (client === thisClient) {
                         Log.i(TAG, "disconnected: $reason")
@@ -670,10 +678,12 @@ class CompanionService : Service() {
                             // A dropped link. If the computer keeps refusing, the
                             // policy slows the pace on its own - it is probably
                             // switched off and the phone never heard it say so.
-                            reconnectPolicy.onFailure()
-                            Status.state = "Disconnected · retrying"
-                            updateNotification("Disconnected · retrying")
-                            scheduleReconnect()
+                            if (next.redials) reconnectPolicy.onFailure()
+                            Status.state = next.status
+                            updateNotification(next.status)
+                            // A refusal only the user can answer is not
+                            // retried: they scan or type a new code.
+                            if (next.redials) scheduleReconnect()
                         }
                     }
                 }
