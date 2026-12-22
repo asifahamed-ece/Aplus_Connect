@@ -49,8 +49,10 @@ class CompanionClient(
     private val onFileChunk: (id: String, index: Int, bytes: ByteArray) -> Unit = { _, _, _ -> },
     private val onFileDone: (id: String) -> Unit = { },
     private val onNotificationAction: (id: String, action: String) -> Unit = { _, _ -> },
-    private val onMediaCommand: (command: String, positionMs: Long?) -> Unit = { _, _ -> },
-    private val onMediaStateRequest: () -> Unit = {},
+    /** pkg is the app it is for; an older computer names none. */
+    private val onMediaCommand: (command: String, positionMs: Long?, pkg: String?) -> Unit = { _, _, _ -> },
+    /** perApp: whether the computer can show a player for every app. */
+    private val onMediaStateRequest: (perApp: Boolean) -> Unit = {},
     private val onFileListRequest: (path: String) -> Unit = { },
     private val onFileSendRequest: (path: String, requestId: String) -> Unit = { _, _ -> },
     private val onFileSearchRequest: (query: String, fresh: Boolean) -> Unit = { _, _ -> },
@@ -596,6 +598,7 @@ class CompanionClient(
                             } else {
                                 null
                             },
+                            message.payload.optString("pkg").ifEmpty { null },
                         )
                     } catch (e: Exception) {
                         // A player that refuses a command must not cost us the
@@ -607,7 +610,7 @@ class CompanionClient(
 
                 if (message.type == Protocol.TYPE_MEDIA_STATE_REQUEST) {
                     try {
-                        onMediaStateRequest()
+                        onMediaStateRequest(message.payload.optBoolean("perApp"))
                     } catch (e: Exception) {
                         Log.w(TAG, "the media-state request failed: ${e.message}")
                     }

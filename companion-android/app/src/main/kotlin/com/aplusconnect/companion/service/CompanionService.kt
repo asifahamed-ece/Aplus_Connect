@@ -312,7 +312,8 @@ class CompanionService : Service() {
             // out. Every caller of publish() is a background thread (the
             // ticker, the session callbacks, the send thread), which is what
             // makes a socket write legal here.
-            send = { payload -> sendMediaState(payload) },
+            send = { payload -> sendMedia(Protocol.TYPE_MEDIA_STATE, payload) },
+            sendOff = { pkg -> sendMedia(Protocol.TYPE_MEDIA_OFF, FeaturePayloads.mediaOff(pkg)) },
         ).also { it.start() }
 
         // The foreground type is named explicitly, and it is the connection
@@ -630,13 +631,12 @@ class CompanionService : Service() {
                         Status.state = "Connected to ${settings.host}"
                         updateNotification("Connected to ${settings.host}")
                         sendThread.execute { flushPending(); flushNotifications() }
-                        // A desktop that just connected wants the current track,
-                        // not one that appears at the next state change. start() is
-                        // a no-op when already running, and retries the case where
+                        // A desktop that just connected wants what plays now,
+                        // not what appears at the next state change. This also
+                        // retries the case where
                         // notification access arrived after the service started.
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            mediaBridge?.start()
-                            mediaBridge?.publish()
+                            mediaBridge?.onConnected()
                         }
                         // The storage walk is slow, so it starts now rather than on
                         // the user's first keystroke in the search box.
@@ -694,17 +694,16 @@ class CompanionService : Service() {
             onNotificationAction = { id, action ->
                 PhoneNotificationListener.handleRemote(id, action)
             },
-            onMediaCommand = { command, positionMs ->
-                mediaBridge?.command(command, positionMs)
+            onMediaCommand = { command, positionMs, pkg ->
+                mediaBridge?.command(command, positionMs, pkg)
             },
-            onMediaStateRequest = {
+            onMediaStateRequest = { perApp ->
                 // The desktop restarted or the link came back up: its player is
                 // empty. Retry the listener grant, then publish what is playing.
                 // This callback runs on the socket reader thread; the media
                 // session listener needs the main thread's Looper.
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    mediaBridge?.start()
-                    mediaBridge?.publish()
+                    mediaBridge?.onRequested(perApp)
                 }
             },
             onFileListRequest = { path ->
@@ -909,10 +908,10 @@ class CompanionService : Service() {
     }
 
     /** Sends the now-playing state, or drops it when the session is down. */
-    private fun sendMediaState(payload: JSONObject): Boolean {
+    private fun sendMedia(type: String, payload: JSONObject): Boolean {
         val c = client
         if (c == null || !c.isReady) return false
-        return c.sendMessage(Protocol.TYPE_MEDIA_STATE, payload)
+        return c.sendMessage(type, payload)
     }
 
     /**

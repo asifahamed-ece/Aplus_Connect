@@ -22,6 +22,8 @@ object Protocol {
     const val TYPE_NOTIFICATION_REMOVED = "notification-removed"
     const val TYPE_NOTIFICATION_ACTION = "notification-action"
     const val TYPE_MEDIA_STATE = "media-state"
+    /** Phone → desktop: one app is done playing. */
+    const val TYPE_MEDIA_OFF = "media-off"
     const val TYPE_MEDIA_COMMAND = "media-command"
     /** Desktop → phone: republish the current track after a reconnect. */
     const val TYPE_MEDIA_STATE_REQUEST = "media-state-request"
