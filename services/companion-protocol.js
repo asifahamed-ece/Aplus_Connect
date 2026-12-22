@@ -309,6 +309,7 @@ function buildMediaState(s) {
   if (s.art) state.art = s.art;
   if (s.artCleared) state.artCleared = true;
   if (s.idle) state.idle = true;
+  if (s.perApp) state.perApp = true;
   return state;
 }
 
@@ -336,6 +337,9 @@ function parseMediaState(payload) {
   // "Nothing is playing any more", which is not the same as a paused track:
   // the desktop clears the player rather than leaving the last one on screen.
   if (payload.idle === true) state.idle = true;
+  // The phone reports every app, and says media-off when one is done. Without
+  // this it follows one app at a time.
+  if (payload.perApp === true) state.perApp = true;
   return state;
 }
 

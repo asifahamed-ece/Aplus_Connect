@@ -813,7 +813,7 @@ class CompanionService extends EventEmitter {
     }
 
     if (routeNotification(this, message)) return;
-    if (routeMedia(this, message)) return;
+    if (routeMedia(this, message, socket)) return;
     if (routeDeviceInfo(this, message)) return;
     if (routeFileHash(this, message)) return;
     if (routeMirror(this, message)) return;
@@ -1458,14 +1458,15 @@ class CompanionService extends EventEmitter {
   /**
    * Sends a playback command to the phone.
    *
-   * The phone applies it to the session it was showing when the state was
-   * produced, so a command never lands on whatever happens to play later.
+   * `pkg` names the app it is for, so a command never lands on another one. A
+   * phone that follows one app at a time gets none, and uses that app.
    */
-  sendMediaCommand(command, positionMs) {
+  sendMediaCommand(command, positionMs, pkg) {
     if (typeof command !== 'string' || !command) return false;
 
     const payload = { type: protocol.TYPES.MEDIA_COMMAND, command };
     if (typeof positionMs === 'number') payload.positionMs = positionMs;
+    if (pkg) payload.pkg = pkg;
 
     const frame = protocol.encode({
       version: protocol.PROTOCOL_VERSION,
@@ -1487,13 +1488,15 @@ class CompanionService extends EventEmitter {
    * panel independent of the order the two sides came up in.
    */
   requestMediaState() {
-    console.log('[mpris] asking the phone for its current track');
+    console.log('[mpris] asking the phone what it is playing');
     const frame = protocol.encode({
       version: protocol.PROTOCOL_VERSION,
       type: protocol.TYPES.MEDIA_STATE_REQUEST,
       id: crypto.randomUUID(),
       ts: Date.now(),
-      payload: {},
+      // This computer has a player for every app. A phone that is not told so
+      // keeps to one, because an older computer would mix them all up.
+      payload: { perApp: true },
     });
     return sendToPhones(this, frame, 'a media-state request') > 0;
   }
@@ -1717,16 +1720,21 @@ function routeFileHash(service, message) {
 CompanionService.routeFileHash = routeFileHash;
 
 /**
- * Routes one media-state message to the service's events.
+ * Routes one media-state or media-off message to the service's events.
  *
  * Exported as a property of the class so the check can drive it without a
  * socket; production calls it from `handleMessage`.
  */
-function routeMedia(service, message) {
+function routeMedia(service, message, socket) {
+  if (message.type === protocol.TYPES.MEDIA_OFF) {
+    const off = protocol.parseMediaOff(message.payload);
+    if (off) service.emit('media-off', off);
+    return true;
+  }
   if (message.type !== protocol.TYPES.MEDIA_STATE) return false;
   const state = protocol.parseMediaState(message.payload);
   if (!state) return false;
-  service.emit('media-state', state);
+  service.emit('media-state', state, socket?.deviceName);
   return true;
 }
 
