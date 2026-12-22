@@ -396,6 +396,9 @@ class CompanionService : Service() {
             systemName?.ifEmpty { null } ?: android.os.Build.MODEL
         }
 
+        val dialSecret = settings.dialSecret
+        val dialCode = settings.pairingCode
+
         var thisClient: CompanionClient? = null
         thisClient = CompanionClient(
             host = host,
@@ -404,11 +407,13 @@ class CompanionService : Service() {
                 UUID.randomUUID().toString().also { settings.deviceId = it }
             },
             deviceName = resolvedName,
-            code = settings.pairingCode,
+            code = dialCode,
             pairing = settings.pairing,
-            sharedSecret = settings.sharedSecret,
+            sharedSecret = dialSecret,
             clipboardAccess = isDefaultKeyboard(),
-            onSecretCreated = { secret -> settings.sharedSecret = secret },
+            onSecretAccepted = { secret ->
+                if (client === thisClient) settings.secretAccepted(secret, dialCode)
+            },
             onFileStart = { id, name, size, mime ->
                 if (incomingFile.start(id, name, size, mime)) {
                     LiveTransfers.start(id, name, LiveTransfers.Direction.Receiving, size)
@@ -494,8 +499,12 @@ class CompanionService : Service() {
                 }
             },
             onPaired = { pcId, fingerprint, pcName ->
-                if (pcId.isNotEmpty()) settings.remember(pcId, fingerprint)
-                if (pcName.isNotEmpty()) settings.pcName = pcName
+                // Not for a connection that was replaced, or whose computer
+                // the user has just told this phone to forget.
+                if (client === thisClient) {
+                    if (pcId.isNotEmpty()) settings.remember(pcId, fingerprint)
+                    if (pcName.isNotEmpty()) settings.pcName = pcName
+                }
             },
             onReady = {
                 if (client === thisClient) {
@@ -525,15 +534,7 @@ class CompanionService : Service() {
                 }
             },
             onClosed = { reason ->
-                if (reason.contains("auth-failed")
-                    || reason.contains("fingerprint")
-                    || reason.contains("certificate")
-                    || reason.contains("cert")) {
-                    // The computer does not know this phone any more: forget
-                    // the secret so the next attempt pairs with the code.
-                    settings.clearSecret()
-                    Log.w(TAG, "the computer refused our proof, pairing again")
-                }
+                settings.dialFailed(dialSecret, dialCode, reason)
                 if (client === thisClient) {
                     Log.i(TAG, "disconnected: $reason")
                     stopDeviceInfoTimer()
@@ -1891,6 +1892,17 @@ class CompanionService : Service() {
                 }
                 running.stopSelf()
             }
+        }
+
+        /**
+         * Forgets the computer and hangs up on it.
+         *
+         * The connection goes first: one that is still being made could
+         * otherwise save the pairing again right after it was cleared.
+         */
+        fun forgetPairing(context: Context) {
+            stop(context)
+            CompanionSettings(context).forget()
         }
 
         /** Streams a chosen file to the PC's Downloads directory over TLS. */
