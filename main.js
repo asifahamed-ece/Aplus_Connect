@@ -65,7 +65,7 @@ const CompanionService = require('./services/companion');
 const { endPairingWithWindow } = require('./services/pairing-window');
 const MirrorService = require('./services/mirror');
 const h264 = require('./services/h264');
-const { MprisService } = require('./services/mpris');
+const { MprisPlayers } = require('./services/mpris');
 const { DesktopSendService } = require('./services/desktop-send');
 const { DesktopNotify } = require('./services/desktop-notify');
 
@@ -109,10 +109,10 @@ let mirror = null;
 let mirrorCodec = null;
 let mirrorInfo = { state: 'idle', reason: null, width: 0, height: 0, encoder: '', port: 0 };
 
-// The phone's media session, published as an MPRIS player so the desktop shell
-// (Caelestia, Waybar, playerctl) can show and control it. The app has no media
+// The phone's media apps, each published as an MPRIS player so the desktop shell
+// (Caelestia, Waybar, playerctl) can show and control them. The app has no media
 // panel of its own on purpose.
-const mpris = new MprisService();
+const mpris = new MprisPlayers();
 
 const desktopSend = new DesktopSendService(companion, {
   // How the "Send to phone" entry starts the app when it is closed: the
@@ -602,22 +602,10 @@ function setupServiceEvents() {
     notifications.closeDesktop(id);
   });
 
-  companion.on('media-state', (state) => {
-    // An idle state means the phone stopped playing: withdraw the player
-    // rather than leaving the shell showing a track that ended minutes ago.
-    if (state && state.idle) {
-      console.log('[mpris] phone went idle; withdrawing the player');
-      mpris.clear();
-      return;
-    }
-    // The app used to log to /dev/null, so a phone that never published a
-    // track looked identical to a shell that failed to display one. Log the
-    // transition, not every position tick.
-    if (!mpris.state || mpris.state.title !== state?.title) {
-      console.log(`[mpris] phone track: ${state?.title || '(none)'}`);
-    }
-    mpris.update(state);
-  });
+  // A player per app: it appears with the app's first track and goes when the
+  // phone says the app is done, or that nothing plays at all.
+  companion.on('media-state', (state, deviceName) => mpris.update(state, deviceName));
+  companion.on('media-off', ({ pkg }) => mpris.remove(pkg));
 
   // The phone's vitals: the desktop's device cards use them instead of the
   // dashes they show while only the companion channel is connected.
@@ -625,8 +613,8 @@ function setupServiceEvents() {
     sendToRenderer('event:companion-device-info', info);
   });
 
-  mpris.on('command', (name, positionMs) => {
-    companion.sendMediaCommand(name, positionMs);
+  mpris.on('command', (name, positionMs, pkg) => {
+    companion.sendMediaCommand(name, positionMs, pkg);
   });
 
   // ---- screen mirroring ---------------------------------------------------
@@ -1070,7 +1058,6 @@ app.whenReady().then(() => {
   // Start continuous device discovery and companion server
   adb.startPolling(2500);
   companion.start();
-  mpris.start().catch((e) => console.error('[mpris] start failed:', e.message));
   desktopSend.start().catch((e) => console.error('[desktop-send] start failed:', e.message));
 
   app.on('activate', () => {
@@ -1102,7 +1089,7 @@ app.on('before-quit', async (event) => {
     companion.stop();
     clipboardSync.stop();
     notifications.stop();
-    mpris.stop();
+    mpris.clear();
     desktopSend.stop();
   } catch (err) {
     console.error('[main] error during quit teardown:', err.message);
