@@ -122,6 +122,8 @@ class CompanionClient(
         socket = null
         input = null
         output = null
+        // It sleeps for ten seconds at a time; there is nothing left to watch.
+        watchdog?.let { if (it !== Thread.currentThread()) it.interrupt() }
     }
 
     /**

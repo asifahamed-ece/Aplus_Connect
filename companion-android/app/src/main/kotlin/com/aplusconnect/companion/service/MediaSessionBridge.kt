@@ -49,9 +49,7 @@ class MediaSessionBridge(
      * computer used to do. Everything that touches the socket goes through
      * this thread instead.
      */
-    private val work = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "companion-media-work").apply { isDaemon = true }
-    }
+    private val work = quietWorker("companion-media-work")
 
     private var manager: MediaSessionManager? = null
     private var controller: MediaController? = null
@@ -139,6 +137,7 @@ class MediaSessionBridge(
         startTicker()
     }
 
+    @Synchronized
     fun stop() {
         running = false
         work.shutdown()
@@ -186,7 +185,10 @@ class MediaSessionBridge(
         adopt(choose(active))
     }
 
+    /** Shares [stop]'s lock, so the ticker cannot follow a session after it. */
+    @Synchronized
     private fun adopt(next: MediaController?) {
+        if (!running) return
         if (next !== controller) {
             try {
                 controller?.unregisterCallback(controllerCallback)

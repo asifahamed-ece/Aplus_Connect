@@ -25,8 +25,8 @@ class ClipboardBridgeReceiver : BroadcastReceiver() {
 
         // A dormant phone stays dormant: the kill switch has to mean it, not
         // "until something wakes the service up".
-        if (!CompanionService.isEnabled(context)) {
-            android.util.Log.i("AplusConnect", "ignoring the clipboard: the switch is off")
+        CompanionService.blockedReason(context)?.let { reason ->
+            android.util.Log.i("AplusConnect", "ignoring the clipboard: $reason")
             return
         }
 
