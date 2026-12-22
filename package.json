@@ -73,6 +73,10 @@
   "author": "Asif Ahamed",
   "license": "MIT",
   "allowScripts": {
-    "electron@44.11.2": true
+    "electron@44.11.2": true,
+    "usocket@1.1.0": true
+  },
+  "overrides": {
+    "usocket": "^1.1.0"
   }
 }
