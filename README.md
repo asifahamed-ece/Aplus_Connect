@@ -19,7 +19,7 @@ It talks to the phone two ways, and you can use either or both.
   read-only, download single or multiple files, and push files to it.
 - **Clipboard sync** — bidirectional, background, no tap required on the
   companion path.
-- **Media control** — the phone's current player is published as an MPRIS
+- **Media control** — each media app on the phone is published as its own MPRIS
   player, so the shell's media widget can pause, skip, and seek it.
 - **Pairing** — by QR code or address + one-time code, with certificate pinning.
 - **Kill switch** — turn the companion off on either side; the choice is
@@ -118,7 +118,7 @@ will not run headless.
 | File transfer | Two-way, any folder | Browse/search the phone, download, and send files to it |
 | Clipboard | Two-way | Two-way, with no tap on the phone |
 | Notifications | App name only (text is a placeholder) | Real text, dismissible from the desktop |
-| Media control | — | Phone appears as an MPRIS player |
+| Media control | — | Each phone app appears as its own MPRIS player |
 
 The companion path is a small app on the phone that dials out to this desktop
 over TLS. The phone never opens a listening port.
