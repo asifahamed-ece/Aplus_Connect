@@ -23,14 +23,14 @@ internal object MediaPolicy {
 
     /**
      * @param askedPerApp what the computer's request said, or null before it came
-     * @param sinceConnectMs how long the connection has been up
+     * @param sinceConnectMs how long the connection has been up, or null while there is none
      */
-    fun mode(askedPerApp: Boolean?, sinceConnectMs: Long): Mode = when {
+    fun mode(askedPerApp: Boolean?, sinceConnectMs: Long?): Mode = when {
         askedPerApp == true -> Mode.PerApp
         askedPerApp == false -> Mode.Single
         // Starting with one player and switching a moment later would flash a
         // player on the computer at every connection.
-        sinceConnectMs < WAIT_FOR_REQUEST_MS -> Mode.Waiting
+        sinceConnectMs == null || sinceConnectMs < WAIT_FOR_REQUEST_MS -> Mode.Waiting
         else -> Mode.Single
     }
 

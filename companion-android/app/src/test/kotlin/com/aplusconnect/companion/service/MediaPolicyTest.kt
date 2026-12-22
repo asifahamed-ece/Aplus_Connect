@@ -39,6 +39,7 @@ class MediaPolicyTest {
 
     @Test
     fun `a computer that never asks gets one player after a moment`() {
+        assertEquals(Mode.Waiting, MediaPolicy.mode(null, null))
         assertEquals(Mode.Waiting, MediaPolicy.mode(null, 0))
         assertEquals(Mode.Waiting, MediaPolicy.mode(null, MediaPolicy.WAIT_FOR_REQUEST_MS - 1))
         assertEquals(Mode.Single, MediaPolicy.mode(null, MediaPolicy.WAIT_FOR_REQUEST_MS))

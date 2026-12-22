@@ -730,6 +730,7 @@ class CompanionService : Service() {
             },
         )
         client = thisClient
+        mediaBridge?.onDialling()
         thisClient.connect()
     }
 

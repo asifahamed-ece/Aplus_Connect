@@ -159,12 +159,12 @@ class MediaSessionBridge(
 
     /** When the computer connected, and what it asked for since. */
     @Volatile
-    private var connectedAt = 0L
+    private var connectedAt: Long? = null
     @Volatile
     private var askedPerApp: Boolean? = null
 
     private val mode: MediaPolicy.Mode
-        get() = MediaPolicy.mode(askedPerApp, android.os.SystemClock.elapsedRealtime() - connectedAt)
+        get() = MediaPolicy.mode(askedPerApp, connectedAt?.let { android.os.SystemClock.elapsedRealtime() - it })
 
     @Volatile
     private var running = false
@@ -173,9 +173,19 @@ class MediaSessionBridge(
     private val sessionsChanged =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers -> adopt(controllers) }
 
+    /**
+     * A new connection is being made, perhaps to another version of the computer.
+     *
+     * Before it is up, not after: what the last computer asked for must not
+     * shape the first thing this one is sent.
+     */
+    fun onDialling() {
+        connectedAt = null
+        askedPerApp = null
+    }
+
     /** A computer connected. It has no players yet, and has not said how many it can show. */
     fun onConnected() {
-        askedPerApp = null
         connectedAt = android.os.SystemClock.elapsedRealtime()
         startOver()
     }
