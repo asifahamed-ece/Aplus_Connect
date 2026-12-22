@@ -1393,6 +1393,7 @@ class CompanionService : Service() {
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setOngoing(true)
+            .setContentIntent(openAppIntent())
             .addAction(
                 Notification.Action.Builder(
                     Icon.createWithResource(this, R.drawable.ic_aplus_clipboard),
@@ -1414,6 +1415,31 @@ class CompanionService : Service() {
             )
         }
         return builder.build()
+    }
+
+    /**
+     * Tapping the notification itself opens the app.
+     *
+     * The same intent the launcher sends, so a task started from here is the
+     * one the launcher icon returns to. CLEAR_TOP with SINGLE_TOP hands the
+     * tap to the MainActivity that is already open: it uses the standard
+     * launch mode, which would otherwise stack a second one on top.
+     */
+    private fun openAppIntent(): PendingIntent {
+        val intent = Intent(this, com.aplusconnect.companion.MainActivity::class.java)
+            .setAction(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+        return PendingIntent.getActivity(
+            this,
+            5,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
     }
 
     /**
