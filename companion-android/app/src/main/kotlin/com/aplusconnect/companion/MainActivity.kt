@@ -73,6 +73,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.aplusconnect.companion.data.ClipHistorySnapshot
 import com.aplusconnect.companion.data.CompanionSettings
 import com.aplusconnect.companion.data.Direction
 import com.aplusconnect.companion.data.FileHistory
@@ -113,8 +114,10 @@ import com.aplusconnect.companion.ui.theme.AplusTheme
 import com.aplusconnect.companion.ui.theme.AplusType
 import com.aplusconnect.companion.ui.theme.Radius
 import com.aplusconnect.companion.ui.theme.ThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -280,7 +283,8 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
     var lastSyncedText by remember { mutableStateOf(CompanionService.Status.lastSyncedText) }
     var lastDirection by remember { mutableStateOf(CompanionService.Status.lastDirection) }
     var lastSyncedTime by remember { mutableStateOf(CompanionService.Status.lastSyncedTime) }
-    var historyItems by remember { mutableStateOf(settings.getHistory()) }
+    var clipHistory by remember { mutableStateOf(ClipHistorySnapshot.NotLoaded) }
+    val historyItems = clipHistory.entries
 
     // Files shared with the computer, sent and received. The History page
     // shows them; the Files page only shows sends that are still moving.
@@ -345,7 +349,6 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
                 fileHistorySeen = version
                 fileHistoryEntries = fileHistory.entries()
             }
-            historyItems = settings.getHistory()
             paired = settings.pairing != null
             keyboardActive = isDefaultKeyboard(context)
             batteryOptimized = isBatteryOptimized(context)
@@ -355,6 +358,17 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
             CompanionService.Status.lastTransferError?.let { err ->
                 notify(err, error = true)
                 CompanionService.Status.lastTransferError = null
+            }
+            delay(500L)
+        }
+    }
+
+    // The clipboard history is parsed only when it changed, off the UI thread.
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (CompanionSettings.historyVersion != clipHistory.version) {
+                val loaded = withContext(Dispatchers.Default) { settings.historySnapshot() }
+                clipHistory = clipHistory.orNewer(loaded)
             }
             delay(500L)
         }
@@ -761,8 +775,7 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
             body = "Removes ${historyItems.size} saved clips from this phone. The computer keeps its own history.",
             confirmLabel = "Clear",
             onConfirm = {
-                settings.clearHistory()
-                historyItems = emptyList()
+                clipHistory = settings.clearHistory()
                 confirm = Confirm.None
                 notify("Clipboard history cleared")
             },
