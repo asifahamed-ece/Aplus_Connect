@@ -6,6 +6,32 @@ All notable changes to A+ Connect are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.1.7] — Unreleased
+
+### Added
+
+- **A media player for every phone app.** Each app with a media session gets
+  its own MPRIS player on the desktop, with its own track, cover and controls,
+  and paused apps stay available. Both sides need 1.1.7; with an older one
+  there is a single player, as before.
+
+### Fixed
+
+- **Switching the phone connection off stops everything.** The retries, the
+  timers, the background service and the "Disconnected · retrying"
+  notification all end, and nothing starts them again while it is off.
+- **Tapping the phone's status notification opens the app.**
+- **The clipboard page stays smooth with a long history.**
+- **Pairing codes cannot be guessed.** A code works only while it is on
+  screen, and five wrong tries cancel it.
+- **A malformed or oversized login no longer crashes the desktop** or fills
+  its memory.
+- **The phone keeps a pairing secret only once the computer accepts it**, and
+  asks for a new code instead of retrying a refused one. "Forget pairing" now
+  clears everything.
+- **No ghost media player after quitting.** Programs started by the desktop
+  app, such as the adb server, no longer inherit its D-Bus connection.
+
 ## [1.1.6] — 2026-12-14
 
 Failure-hardening release: errors that used to vanish silently now surface,
