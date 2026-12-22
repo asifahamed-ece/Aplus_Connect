@@ -174,7 +174,8 @@ class MainActivity : ComponentActivity() {
 
         intent?.getStringExtra(EXTRA_HOST)?.let { settings.host = it }
         intent?.getIntExtra(EXTRA_PORT, 0)?.takeIf { it > 0 }?.let { settings.port = it }
-        intent?.getStringExtra(EXTRA_CODE)?.let { settings.pairingCode = it }
+        // A recreated activity carries the same extras; only a new code pairs.
+        intent?.getStringExtra(EXTRA_CODE)?.takeIf { it != settings.pairingCode }?.let { settings.requestPairing(it) }
         if (settings.host.isNotEmpty()) {
             CompanionService.start(applicationContext)
         }
@@ -359,9 +360,21 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
         }
     }
 
-    fun connectNow() {
+    /** False, with the reason on screen, when this phone is switched off. */
+    fun connectNow(): Boolean {
+        val blocked = CompanionService.blockedReason(context)
+        if (blocked != null) {
+            notify(if (companionEnabled) "$blocked." else "$blocked. Turn it on to connect.")
+            return false
+        }
         askedToConnect = true
         CompanionService.reconnect(context)
+        return true
+    }
+
+    fun sendClip(text: String, done: String) {
+        if (CompanionService.deliverClipboard(context, text)) notify(done)
+        else notify("${CompanionService.blockedReason(context) ?: "Couldn't reach the computer"}.", error = true)
     }
 
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -610,8 +623,7 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                     val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
                                     if (clip.isNotEmpty()) {
-                                        CompanionService.deliverClipboard(context, clip)
-                                        notify("Sent this phone's clipboard to the computer")
+                                        sendClip(clip, "Sent this phone's clipboard to the computer")
                                     } else {
                                         notify("This phone's clipboard is empty.")
                                     }
@@ -670,13 +682,12 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
                     }
                     settings.host = info.host
                     settings.port = info.port
-                    settings.pairingCode = info.code
+                    settings.requestPairing(info.code)
                     settings.pcName = info.pcName
                     host = info.host
                     port = info.port
                     tab = Tab.Connect
-                    connectNow()
-                    notify("Pairing with ${info.pcName}…")
+                    if (connectNow()) notify("Pairing with ${info.pcName}…")
                 }
             },
             onClose = { showScanner = false },
@@ -692,7 +703,7 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
             onConnect = { h, p, code ->
                 settings.host = h
                 settings.port = p
-                settings.pairingCode = code
+                settings.requestPairing(code)
                 host = h
                 port = p
                 showManual = false
@@ -723,8 +734,7 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
         SendTextDialog(
             onSend = { text ->
                 if (text.isNotEmpty()) {
-                    CompanionService.deliverClipboard(context, text)
-                    notify("Sent to the computer's clipboard")
+                    sendClip(text, "Sent to the computer's clipboard")
                 }
                 showSendText = false
             },
@@ -738,7 +748,8 @@ private fun MainScreen(settings: CompanionSettings, appearance: SettingsAppearan
             body = "This phone stops trusting the computer. To connect again you'll scan a new QR code.",
             confirmLabel = "Forget",
             onConfirm = {
-                settings.forget()
+                CompanionService.forgetPairing(context)
+                host = ""
                 paired = false
                 confirm = Confirm.None
                 notify("Pairing forgotten")

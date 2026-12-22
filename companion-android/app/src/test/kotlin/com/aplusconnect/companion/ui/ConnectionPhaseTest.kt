@@ -1,5 +1,6 @@
 package com.aplusconnect.companion.ui
 
+import com.aplusconnect.companion.net.AfterFailure
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -46,6 +47,18 @@ class ConnectionPhaseTest {
     @Test
     fun `no stored computer asks to scan`() {
         assertEquals(PrimaryAction.ScanQr, phase(hasHost = false).primaryAction)
+    }
+
+    @Test
+    fun `a refused pairing asks to scan instead of pretending to connect`() {
+        for (refusal in AfterFailure.values().filter { !it.redials }) {
+            val p = phase(asked = true, state = refusal.status)
+            assertEquals(ConnectionPhase.NotPaired, p)
+            assertEquals(PrimaryAction.ScanQr, p.primaryAction)
+        }
+        for (retry in AfterFailure.values().filter { it.redials }) {
+            assertEquals(ConnectionPhase.Connecting, phase(state = retry.status))
+        }
     }
 
     @Test

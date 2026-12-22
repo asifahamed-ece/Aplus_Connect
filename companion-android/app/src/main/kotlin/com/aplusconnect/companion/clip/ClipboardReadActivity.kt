@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 import com.aplusconnect.companion.protocol.ClipboardPayloads
 import com.aplusconnect.companion.service.CompanionService
 
@@ -54,7 +55,10 @@ class ClipboardReadActivity : Activity() {
         val payload = readClipboard()
         if (payload != null) {
             Log.i(TAG, "read ${payload.text.length} characters")
-            CompanionService.deliverClipboard(this, payload.text)
+            if (!CompanionService.deliverClipboard(this, payload.text)) {
+                val reason = CompanionService.blockedReason(this) ?: "Couldn't reach the computer"
+                Toast.makeText(applicationContext, "A+ Connect: $reason", Toast.LENGTH_SHORT).show()
+            }
         }
         finish()
     }

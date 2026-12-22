@@ -1,5 +1,7 @@
 package com.aplusconnect.companion.ui
 
+import com.aplusconnect.companion.net.AfterFailure
+
 /**
  * What the Connect page says about the link, derived from the service.
  *
@@ -51,6 +53,7 @@ internal fun connectionPhase(
     isConnected && mirroring -> ConnectionPhase.Mirroring
     isConnected -> ConnectionPhase.Connected
     !hasHost -> ConnectionPhase.NotPaired
+    AfterFailure.needsPairing(state) -> ConnectionPhase.NotPaired
     state.startsWith("Connecting", ignoreCase = true) -> ConnectionPhase.Connecting
     state.contains("retrying", ignoreCase = true) -> ConnectionPhase.Connecting
     state.contains("computer is off", ignoreCase = true) -> ConnectionPhase.ComputerOff
