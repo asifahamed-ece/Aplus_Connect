@@ -6,7 +6,7 @@ All notable changes to A+ Connect are recorded here. The format follows
 
 ## [Unreleased]
 
-## [1.1.7] — Unreleased
+## [1.1.7] — 2026-12-23
 
 ### Added
 
@@ -31,6 +31,7 @@ All notable changes to A+ Connect are recorded here. The format follows
   clears everything.
 - **No ghost media player after quitting.** Programs started by the desktop
   app, such as the adb server, no longer inherit its D-Bus connection.
+- **Players show the app's name**, not its package name.
 
 ## [1.1.6] — 2026-12-14
 
