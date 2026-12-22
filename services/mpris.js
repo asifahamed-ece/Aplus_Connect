@@ -20,6 +20,7 @@ const os = require('os');
 const path = require('path');
 const { isDeepStrictEqual } = require('util');
 const dbus = require('dbus-next');
+const { sessionBus } = require('./session-bus');
 
 const { Interface, ACCESS_READ } = dbus.interface;
 const { Variant } = dbus;
@@ -393,7 +394,7 @@ class MprisService extends EventEmitter {
   }
 
   connect() {
-    return dbus.sessionBus();
+    return sessionBus();
   }
 
   async start() {

@@ -132,6 +132,15 @@ const checks = {
     assert.strictEqual(player.started, false);
   },
 
+  'the bus connection is not handed to child processes'() {
+    const { nodeSocketAddress } = require('../services/session-bus');
+    assert.strictEqual(
+      nodeSocketAddress('unix:path=/run/user/1000/bus,guid=ab'),
+      'unix:socket=/run/user/1000/bus,guid=ab'
+    );
+    assert.strictEqual(nodeSocketAddress('unix:abstract=/tmp/x'), 'unix:abstract=/tmp/x');
+  },
+
   'the wire carries the app both ways'() {
     const written = [];
     const service = new EventEmitter();
