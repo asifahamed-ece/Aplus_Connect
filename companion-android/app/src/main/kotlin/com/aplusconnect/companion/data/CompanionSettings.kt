@@ -3,7 +3,6 @@ package com.aplusconnect.companion.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.aplusconnect.companion.protocol.Pairing
-import org.json.JSONArray
 import org.json.JSONObject
 
 /** One item in the phone's synced clipboard history. */
@@ -137,33 +136,33 @@ class CompanionSettings(context: Context) {
         pairing = null
     }
 
-    fun getHistory(): List<ClipHistoryEntry> {
-        val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
-        return try {
-            val array = JSONArray(raw)
-            (0 until array.length()).map { i ->
-                ClipHistoryEntry.fromJson(array.getJSONObject(i))
-            }
-        } catch (_: Exception) {
-            emptyList()
+    /**
+     * Reads and parses the clipboard history. Up to 50 clips of any length, so
+     * call it off the UI thread, and only when [historyVersion] has moved.
+     */
+    fun historySnapshot(): ClipHistorySnapshot {
+        val version: Int
+        val raw: String?
+        synchronized(historyLock) {
+            version = historyVersion
+            raw = prefs.getString(KEY_HISTORY, null)
+        }
+        return ClipHistorySnapshot(version, ClipHistoryRules.decode(raw))
+    }
+
+    fun addHistory(entry: ClipHistoryEntry) {
+        synchronized(historyLock) {
+            val current = ClipHistoryRules.decode(prefs.getString(KEY_HISTORY, null))
+            val next = ClipHistoryRules.add(current, entry) ?: return
+            prefs.edit().putString(KEY_HISTORY, ClipHistoryRules.encode(next)).apply()
+            historyVersion++
         }
     }
 
-    @Synchronized
-    fun addHistory(entry: ClipHistoryEntry) {
-        val current = getHistory().toMutableList()
-        // Deduplicate recent if same text
-        if (current.isNotEmpty() && current.first().text == entry.text) return
-        current.add(0, entry)
-        while (current.size > 50) current.removeAt(current.size - 1)
-        val array = JSONArray()
-        for (item in current) array.put(item.toJson())
-        prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
-    }
-
-    @Synchronized
-    fun clearHistory() {
+    /** Clears the history and returns the empty state, ready to show. */
+    fun clearHistory(): ClipHistorySnapshot = synchronized(historyLock) {
         prefs.edit().remove(KEY_HISTORY).apply()
+        ClipHistorySnapshot(++historyVersion, emptyList())
     }
 
     /** Appearance: "system", "light" or "dark". Local to the phone; no protocol change. */
@@ -195,6 +194,17 @@ class CompanionSettings(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC, value).apply()
 
     companion object {
+        /**
+         * Shared by every instance: the service and the UI each have their own,
+         * over the same stored history.
+         */
+        private val historyLock = Any()
+
+        /** Bumped whenever the clipboard history changes, so the UI re-reads it. */
+        @Volatile
+        var historyVersion: Int = 0
+            private set
+
         private const val KEY_HOST = "host"
         private const val KEY_ENABLED = "enabled"
         private const val KEY_PORT = "port"
