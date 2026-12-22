@@ -107,7 +107,7 @@ class ClipboardSyncService extends EventEmitter {
     } else if (this.child) {
       this.setStatus('syncing', this.deviceId);
     } else if (this.companion && this.companion.status === 'listening') {
-      this.setStatus('idle', `Companion ready (Code: ${this.companion.pairingInfo().code})`);
+      this.setStatus('idle', 'Companion ready');
     } else {
       this.setStatus('idle');
     }

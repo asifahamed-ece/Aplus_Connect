@@ -62,9 +62,10 @@ const FileTransferService = require('./services/file-transfer');
 const ClipboardSyncService = require('./services/clipboard');
 const NotificationService = require('./services/notifications');
 const CompanionService = require('./services/companion');
+const { endPairingWithWindow } = require('./services/pairing-window');
 const MirrorService = require('./services/mirror');
 const h264 = require('./services/h264');
-const { MprisService } = require('./services/mpris');
+const { MprisPlayers } = require('./services/mpris');
 const { DesktopSendService } = require('./services/desktop-send');
 const { DesktopNotify } = require('./services/desktop-notify');
 
@@ -108,10 +109,10 @@ let mirror = null;
 let mirrorCodec = null;
 let mirrorInfo = { state: 'idle', reason: null, width: 0, height: 0, encoder: '', port: 0 };
 
-// The phone's media session, published as an MPRIS player so the desktop shell
-// (Caelestia, Waybar, playerctl) can show and control it. The app has no media
+// The phone's media apps, each published as an MPRIS player so the desktop shell
+// (Caelestia, Waybar, playerctl) can show and control them. The app has no media
 // panel of its own on purpose.
-const mpris = new MprisService();
+const mpris = new MprisPlayers();
 
 const desktopSend = new DesktopSendService(companion, {
   // How the "Send to phone" entry starts the app when it is closed: the
@@ -301,6 +302,7 @@ function createWindow() {
     }
   });
 
+  endPairingWithWindow(mainWindow, companion);
   mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
 
   mainWindow.on('close', (event) => {
@@ -522,20 +524,25 @@ function setupServiceEvents() {
 
   // A rotated pairing code must reach an open pairing dialog at once,
   // otherwise the QR on screen silently expires under the user.
-  companion.on('pairing-code-updated', () => {
+  companion.on('pairing-code-updated', ({ rotated }) => {
     // Snapshot once: pairingQrDataUrl() already encodes pairingInfo(), so
     // reuse that snapshot instead of re-reading (which could mix generations
     // if a second rotation lands mid-generation).
     const info = companion.pairingInfo();
     companion.pairingQrDataUrl()
       .then((dataUrl) => {
-        if (companion.pairingCode !== info.code) return; // superseded by a newer rotation
-        sendToRenderer('event:companion-pairing-code', { dataUrl, info });
+        if (companion.pairingCode !== info.code) return; // superseded, or pairing ended
+        sendToRenderer('event:companion-pairing-code', { dataUrl, info, rotated });
       })
       .catch((e) => {
         console.error('[main] could not refresh pairing QR:', e.message);
         sendToRenderer('event:toast', { message: 'Could not refresh the pairing QR — reopen the pairing dialog', kind: 'err' });
       });
+  });
+
+  // Pairing opened, closed, or was cancelled after too many wrong codes.
+  companion.on('pairing-state', (data) => {
+    sendToRenderer('event:companion-pairing-state', data);
   });
 
   companion.on('client-paired', (data) => {
@@ -595,22 +602,10 @@ function setupServiceEvents() {
     notifications.closeDesktop(id);
   });
 
-  companion.on('media-state', (state) => {
-    // An idle state means the phone stopped playing: withdraw the player
-    // rather than leaving the shell showing a track that ended minutes ago.
-    if (state && state.idle) {
-      console.log('[mpris] phone went idle; withdrawing the player');
-      mpris.clear();
-      return;
-    }
-    // The app used to log to /dev/null, so a phone that never published a
-    // track looked identical to a shell that failed to display one. Log the
-    // transition, not every position tick.
-    if (!mpris.state || mpris.state.title !== state?.title) {
-      console.log(`[mpris] phone track: ${state?.title || '(none)'}`);
-    }
-    mpris.update(state);
-  });
+  // A player per app: it appears with the app's first track and goes when the
+  // phone says the app is done, or that nothing plays at all.
+  companion.on('media-state', (state, deviceName) => mpris.update(state, deviceName));
+  companion.on('media-off', ({ pkg }) => mpris.remove(pkg));
 
   // The phone's vitals: the desktop's device cards use them instead of the
   // dashes they show while only the companion channel is connected.
@@ -618,8 +613,8 @@ function setupServiceEvents() {
     sendToRenderer('event:companion-device-info', info);
   });
 
-  mpris.on('command', (name, positionMs) => {
-    companion.sendMediaCommand(name, positionMs);
+  mpris.on('command', (name, positionMs, pkg) => {
+    companion.sendMediaCommand(name, positionMs, pkg);
   });
 
   // ---- screen mirroring ---------------------------------------------------
@@ -942,13 +937,18 @@ function setupIpcHandlers() {
     sendToRenderer('event:companion-enabled', result);
     return result;
   });
-  ipcMain.handle('companion:qr', async () => {
-    try {
-      const dataUrl = await companion.pairingQrDataUrl();
-      return { success: true, dataUrl, info: companion.pairingInfo() };
-    } catch (err) {
-      return { success: false, message: err.message };
-    }
+  // The renderer opens pairing when it puts a code on screen and closes it when
+  // it takes the code away. The code itself travels as an event.
+  ipcMain.handle('companion:openPairing', async () => {
+    const onScreen = mainWindow && !mainWindow.isDestroyed()
+      && mainWindow.isVisible() && !mainWindow.isMinimized();
+    if (!onScreen) return { success: false };
+    companion.openPairing();
+    return { success: true };
+  });
+  ipcMain.handle('companion:closePairing', async () => {
+    companion.closePairing('user');
+    return { success: true };
   });
   ipcMain.handle('companion:sendFile', async (_, filePath) => {
     // sendFile returns the transfer id, so the row can be cancelled later.
@@ -994,21 +994,6 @@ function setupIpcHandlers() {
   });
   ipcMain.handle('companion:stop', async () => {
     companion.stop();
-    return companion.getInfo();
-  });
-  ipcMain.handle('companion:setCode', async (_, code) => {
-    // A caller-supplied code becomes the current code with a fresh TTL and
-    // the outgoing code kept through the grace window. Anything else is a
-    // caller bug: reject loudly instead of silently rotating to a random
-    // code the caller never asked for.
-    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) {
-      throw new Error('pairing code must be a 6-digit string');
-    }
-    companion.previousPairingCode = companion.pairingCode;
-    companion.previousPairingCodeExpiresAt = Date.now() + 2 * 60 * 1000;
-    companion.pairingCode = code;
-    companion.pairingCodeExpiresAt = Date.now() + 5 * 60 * 1000;
-    companion.emit('pairing-code-updated', { code, expiresAt: companion.pairingCodeExpiresAt });
     return companion.getInfo();
   });
   ipcMain.handle('companion:setDestinationDir', async (_, dirPath) => {
@@ -1073,7 +1058,6 @@ app.whenReady().then(() => {
   // Start continuous device discovery and companion server
   adb.startPolling(2500);
   companion.start();
-  mpris.start().catch((e) => console.error('[mpris] start failed:', e.message));
   desktopSend.start().catch((e) => console.error('[desktop-send] start failed:', e.message));
 
   app.on('activate', () => {
@@ -1105,7 +1089,7 @@ app.on('before-quit', async (event) => {
     companion.stop();
     clipboardSync.stop();
     notifications.stop();
-    mpris.stop();
+    mpris.clear();
     desktopSend.stop();
   } catch (err) {
     console.error('[main] error during quit teardown:', err.message);

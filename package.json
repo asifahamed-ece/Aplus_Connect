@@ -1,6 +1,6 @@
 {
   "name": "a-plus-connect",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "description": "Seamless Linux companion for OPPO Reno & ColorOS devices (O+ Connect Linux Alternative)",
   "main": "main.js",
   "desktopName": "a-plus-connect.desktop",
@@ -28,7 +28,7 @@
   },
   "build": {
     "appId": "com.aplusconnect.desktop",
-    "productName": "A+ Connect",
+    "productName": "A-Plus-Connect",
     "artifactName": "A-Plus-Connect-${version}-${arch}.${ext}",
     "directories": {
       "output": "dist",
@@ -51,7 +51,12 @@
         "AppImage"
       ],
       "category": "Utility",
-      "icon": "assets/icon.png"
+      "icon": "assets/icon.png",
+      "desktop": {
+        "entry": {
+          "Name": "A+ Connect"
+        }
+      }
     }
   },
   "keywords": [

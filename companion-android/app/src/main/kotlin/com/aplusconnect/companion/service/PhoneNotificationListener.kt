@@ -29,6 +29,9 @@ class PhoneNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
+        // The system keeps this listener bound while the phone is off; there
+        // is nothing to prepare for a computer that will not be told.
+        if (CompanionService.blockedReason(this) != null) return
         // This app's own foreground notification is about this very
         // connection ("Connected to ..."). Mirroring it back to the computer
         // gives the user a row they cannot act on and cannot make sense of.

@@ -30,12 +30,15 @@ import com.aplusconnect.companion.file.FileHash
 import com.aplusconnect.companion.file.PhoneFileBrowser
 import com.aplusconnect.companion.file.StorageSearch
 import com.aplusconnect.companion.mirror.ScreenMirror
+import com.aplusconnect.companion.net.AfterFailure
 import com.aplusconnect.companion.net.CompanionClient
 import com.aplusconnect.companion.net.DownloadDestination
 import com.aplusconnect.companion.net.IncomingFile
+import com.aplusconnect.companion.net.LinkGate
 import com.aplusconnect.companion.net.LiveTransfers
 import com.aplusconnect.companion.net.ReconnectPolicy
 import com.aplusconnect.companion.net.VideoClient
+import com.aplusconnect.companion.net.serviceBlockedReason
 import com.aplusconnect.companion.protocol.ClipboardPayload
 import com.aplusconnect.companion.protocol.ClipboardPayloads
 import com.aplusconnect.companion.protocol.FeaturePayloads
@@ -106,9 +109,20 @@ class CompanionService : Service() {
     private lateinit var fileBrowser: PhoneFileBrowser
     /** Built on first search; the file thread is the only thread that touches it. */
     private var searcher: StorageSearch? = null
+    @Volatile
     private var client: CompanionClient? = null
-    private var reconnectAt = 0L
-    private var reconnectRunnable: Runnable? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Shut by [shutDown]; nothing dials, retries or notifies after that. */
+    private val gate = LinkGate(
+        isOn = { settings.enabled },
+        post = { runnable, delayMs -> mainHandler.postDelayed(runnable, delayMs) },
+        unpost = { runnable -> mainHandler.removeCallbacks(runnable) },
+    )
+
+    /** Whether [wakeUp] has run. */
+    private var awake = false
 
     /**
      * Set when the computer hung up on purpose.
@@ -137,6 +151,10 @@ class CompanionService : Service() {
     private var screenMirror: ScreenMirror? = null
     private var videoSocket: VideoClient? = null
 
+    /** The video connection while it is still being made. */
+    @Volatile
+    private var connectingVideo: VideoClient? = null
+
     /**
      * Where a mirror starts and stops.
      *
@@ -145,9 +163,7 @@ class CompanionService : Service() {
      * behind them. Not the reader thread either, which has to keep answering
      * the computer's pings.
      */
-    private val mirrorThread = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "companion-mirror").apply { isDaemon = true }
-    }
+    private val mirrorThread = quietWorker("companion-mirror")
 
     /** Stops mirroring when the screen goes dark, with an honest reason. */
     private val screenOffReceiver = object : BroadcastReceiver() {
@@ -175,9 +191,7 @@ class CompanionService : Service() {
      * cannot run there (NetworkOnMainThreadException closes the session), and
      * it must not run on the reader thread either, which is blocked reading.
      */
-    private val sendThread = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "companion-send").apply { isDaemon = true }
-    }
+    private val sendThread = quietWorker("companion-send")
     private var pendingPayload: ClipboardPayload? = null
 
     /**
@@ -200,9 +214,7 @@ class CompanionService : Service() {
      * Not the reader thread either, which must keep answering the computer's
      * pings or the computer drops the link.
      */
-    private val fileThread = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "companion-files").apply { isDaemon = true }
-    }
+    private val fileThread = quietWorker("companion-files")
 
     /**
      * Searches have their own thread.
@@ -211,9 +223,7 @@ class CompanionService : Service() {
      * must never make a folder listing - which shares [fileThread] - sit behind
      * it. The index itself is shared and locked, so two threads are safe.
      */
-    private val searchThread = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "companion-search").apply { isDaemon = true }
-    }
+    private val searchThread = quietWorker("companion-search")
 
     /**
      * Watches the phone's media database for files this app did not write.
@@ -230,6 +240,7 @@ class CompanionService : Service() {
         android.os.Handler(android.os.Looper.getMainLooper())
     ) {
         override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
+            if (!gate.isOpen) return
             // A download posts hundreds of changes as it grows. Dropping the
             // walking of the whole storage after every one of them would keep
             // the CPU busy for the length of the download, so the rebuild waits
@@ -256,6 +267,30 @@ class CompanionService : Service() {
         destination = DownloadDestination(this)
         fileHistory = FileHistory(this)
         fileBrowser = PhoneFileBrowser(this)
+        createNotificationChannels()
+
+        // Switched off between being asked to start and starting: do nothing
+        // here, and let onStartCommand stop the service again.
+        if (gate.isOpen) wakeUp()
+    }
+
+    private fun createNotificationChannels() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "A+ Connect", NotificationManager.IMPORTANCE_LOW)
+        )
+        manager?.createNotificationChannel(
+            NotificationChannel(TRANSFER_CHANNEL_ID, "File transfers", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Progress of files moving between this phone and the computer"
+                setShowBadge(false)
+            }
+        )
+    }
+
+    /** Starts everything that runs while the phone is on. [shutDown] undoes it. */
+    private fun wakeUp() {
+        if (awake) return
+        awake = true
         instance = this
         watchMediaDatabase()
 
@@ -277,19 +312,10 @@ class CompanionService : Service() {
             // out. Every caller of publish() is a background thread (the
             // ticker, the session callbacks, the send thread), which is what
             // makes a socket write legal here.
-            send = { payload -> sendMediaState(payload) },
+            send = { payload -> sendMedia(Protocol.TYPE_MEDIA_STATE, payload) },
+            sendOff = { pkg -> sendMedia(Protocol.TYPE_MEDIA_OFF, FeaturePayloads.mediaOff(pkg)) },
         ).also { it.start() }
 
-        val manager = getSystemService(NotificationManager::class.java)
-        manager?.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "A+ Connect", NotificationManager.IMPORTANCE_LOW)
-        )
-        manager?.createNotificationChannel(
-            NotificationChannel(TRANSFER_CHANNEL_ID, "File transfers", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Progress of files moving between this phone and the computer"
-                setShowBadge(false)
-            }
-        )
         // The foreground type is named explicitly, and it is the connection
         // type only. Declaring mediaProjection in the manifest is necessary
         // but not enough: Android refuses to start a mediaProjection service
@@ -306,6 +332,23 @@ class CompanionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!gate.isOpen) {
+            // Android restarted a sticky service (no intent), or the switch
+            // moved after the start was asked for. The latter is a promise to
+            // show a notification, and Android crashes an app that stops
+            // without keeping it - so it is shown and taken away at once.
+            if (intent != null) {
+                showForeground(
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                    buildNotification("Phone connection is off"),
+                )
+            }
+            leaveForeground()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        wakeUp()
+
         if (intent?.action == ACTION_STOP_MIRROR) {
             // The Stop sharing action on the foreground notification. It goes
             // through the same teardown as every other trigger.
@@ -337,10 +380,36 @@ class CompanionService : Service() {
     }
 
     override fun onDestroy() {
-        instance = null
+        shutDown("Not connected")
+        super.onDestroy()
+    }
+
+    /**
+     * Stops everything this service started, because the user switched the
+     * phone off or because the service is going away. Runs once.
+     *
+     * The gate shuts first. From then on no late callback - of the connection,
+     * a retry, a mirror that is still starting - can dial again or put the
+     * notification back, so what is taken down here stays down.
+     */
+    private fun shutDown(state: String) {
+        if (!gate.close()) return
+        // Asked to start and refused: there is nothing to undo.
+        if (!awake) return
+        // A start that follows at once belongs to a new service, not this one.
+        if (instance === this) instance = null
+
+        stopDeviceInfoTimer()
+        client?.let { closeOffMainThread(it::close) }
+        client = null
+
         // A projection left running with no service underneath it would keep
-        // the phone's status bar chip up for ever.
-        stopMirror("requested", tellComputer = true)
+        // the phone's status bar chip up for ever. The computer is not told
+        // why: the link that would carry the reason is already closing.
+        connectingVideo?.let { closeOffMainThread(it::close) }
+        stopMirror("requested", tellComputer = false)
+        mirrorRequest = null
+
         try {
             contentResolver.unregisterContentObserver(mediaObserver)
         } catch (e: Exception) {
@@ -349,25 +418,59 @@ class CompanionService : Service() {
         mediaSettled.removeCallbacks(mediaRebuild)
         mediaBridge?.stop()
         mediaBridge = null
-        val activeClient = client
-        client = null
-        // Off the main thread, like every other socket close in this service:
-        // closing one on the main thread throws NetworkOnMainThreadException
-        // and leaves the connection half open.
-        sendThread.execute {
-            try {
-                activeClient?.close()
-            } catch (e: Exception) {
-                Log.w(TAG, "closing the connection failed: ${e.message}")
+
+        // The rest of a half received file is not coming. Its progress
+        // notification is ongoing, so the user could not swipe it away.
+        val manager = getSystemService(NotificationManager::class.java)
+        LiveTransfers.all()
+            .filter { it.direction == LiveTransfers.Direction.Receiving }
+            .forEach {
+                LiveTransfers.cancel(it.id)
+                incomingFile.cancel(it.id)
+                manager?.cancel(transferNotificationId(it.id))
             }
-        }
-        super.onDestroy()
+
+        sendThread.shutdown()
+        // Not shutdownNow: interrupting a capture that is being released would
+        // pull the encoder out from under its own drain thread.
+        mirrorThread.shutdown()
+        fileThread.shutdownNow()
+        searchThread.shutdownNow()
+
+        Status.isConnected = false
+        Status.mirroring = false
+        Status.state = state
+        leaveForeground()
+    }
+
+    /** Takes this service's own notifications away. */
+    private fun leaveForeground() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.cancel(NOTIFICATION_ID)
+        manager?.cancel(MIRROR_NOTIFICATION_ID)
+    }
+
+    /**
+     * Closes a connection from a thread of its own.
+     *
+     * Closing one on the main thread throws NetworkOnMainThreadException and
+     * leaves it half open. The send thread is no place for it either: it may
+     * be stuck in a write that only this close can end.
+     */
+    private fun closeOffMainThread(close: () -> Unit) {
+        Thread(close, "companion-close").apply { isDaemon = true }.start()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun connect() {
+    private fun connect() = gate.whileOpen { dial() }
+
+    /** Only through [connect], which keeps a phone that is off from dialling. */
+    private fun dial() {
         if (client != null) return
+        // This is the attempt a waiting retry was for.
+        gate.cancelRetry()
 
         // Connecting is the user's word (Reconnect, or the service starting),
         // so a previous hang-up no longer applies.
@@ -377,6 +480,15 @@ class CompanionService : Service() {
         if (host.isEmpty()) {
             Log.i(TAG, "no computer configured yet")
             Status.state = "No computer configured"
+            return
+        }
+
+        val dial = settings.nextDial()
+        if (dial == null) {
+            Log.i(TAG, "not dialling: the phone has to be paired first")
+            // Keep the more exact reason when a refusal has just given one.
+            if (!AfterFailure.needsPairing(Status.state)) Status.state = AfterFailure.NotRecognised.status
+            updateNotification(Status.state)
             return
         }
 
@@ -404,11 +516,16 @@ class CompanionService : Service() {
                 UUID.randomUUID().toString().also { settings.deviceId = it }
             },
             deviceName = resolvedName,
-            code = settings.pairingCode,
+            code = dial.code,
             pairing = settings.pairing,
-            sharedSecret = settings.sharedSecret,
+            sharedSecret = dial.secret,
+            offerSecret = dial.offers,
             clipboardAccess = isDefaultKeyboard(),
-            onSecretCreated = { secret -> settings.sharedSecret = secret },
+            onSecretAccepted = {
+                gate.whileOpen {
+                    if (client === thisClient) settings.pairingAccepted(dial)
+                }
+            },
             onFileStart = { id, name, size, mime ->
                 if (incomingFile.start(id, name, size, mime)) {
                     LiveTransfers.start(id, name, LiveTransfers.Direction.Receiving, size)
@@ -494,77 +611,80 @@ class CompanionService : Service() {
                 }
             },
             onPaired = { pcId, fingerprint, pcName ->
-                if (pcId.isNotEmpty()) settings.remember(pcId, fingerprint)
-                if (pcName.isNotEmpty()) settings.pcName = pcName
+                // Not for a connection that was replaced, or whose computer
+                // the user has just told this phone to forget.
+                gate.whileOpen {
+                    if (client === thisClient) {
+                        if (pcId.isNotEmpty()) settings.remember(pcId, fingerprint)
+                        if (pcName.isNotEmpty()) settings.pcName = pcName
+                    }
+                }
             },
             onReady = {
-                if (client === thisClient) {
-                    Log.i(TAG, "connected to the computer")
-                    // The computer is there: whatever the phone assumed while
-                    // it was away is wrong now.
-                    reconnectPolicy.onConnected()
-                    Status.isConnected = true
-                    Status.state = "Connected to ${settings.host}"
-                    updateNotification("Connected to ${settings.host}")
-                    sendThread.execute { flushPending(); flushNotifications() }
-                    // A desktop that just connected wants the current track,
-                    // not one that appears at the next state change. start() is
-                    // a no-op when already running, and retries the case where
-                    // notification access arrived after the service started.
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        mediaBridge?.start()
-                        mediaBridge?.publish()
+                gate.whileOpen {
+                    if (client === thisClient) {
+                        Log.i(TAG, "connected to the computer")
+                        // The computer is there: whatever the phone assumed while
+                        // it was away is wrong now.
+                        reconnectPolicy.onConnected()
+                        Status.isConnected = true
+                        Status.state = "Connected to ${settings.host}"
+                        updateNotification("Connected to ${settings.host}")
+                        sendThread.execute { flushPending(); flushNotifications() }
+                        // A desktop that just connected wants what plays now,
+                        // not what appears at the next state change. This also
+                        // retries the case where
+                        // notification access arrived after the service started.
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            mediaBridge?.onConnected()
+                        }
+                        // The storage walk is slow, so it starts now rather than on
+                        // the user's first keystroke in the search box.
+                        searchThread.execute { searcher()?.warm() }
+                        // The computer's device cards want our vitals right away,
+                        // and from then on every 60 s.
+                        sendThread.execute { publishDeviceInfo() }
+                        startDeviceInfoTimer()
                     }
-                    // The storage walk is slow, so it starts now rather than on
-                    // the user's first keystroke in the search box.
-                    searchThread.execute { searcher()?.warm() }
-                    // The computer's device cards want our vitals right away,
-                    // and from then on every 60 s.
-                    sendThread.execute { publishDeviceInfo() }
-                    startDeviceInfoTimer()
                 }
             },
             onClosed = { reason ->
-                if (reason.contains("auth-failed")
-                    || reason.contains("fingerprint")
-                    || reason.contains("certificate")
-                    || reason.contains("cert")) {
-                    // The computer does not know this phone any more: forget
-                    // the secret so the next attempt pairs with the code.
-                    settings.clearSecret()
-                    Log.w(TAG, "the computer refused our proof, pairing again")
-                }
-                if (client === thisClient) {
-                    Log.i(TAG, "disconnected: $reason")
-                    stopDeviceInfoTimer()
-                    // Clearing the slot is what lets the reconnect loop (and
-                    // the Reconnect button) actually connect again: connect()
-                    // refuses to run while a client is still recorded.
-                    client = null
-                    Status.isConnected = false
-                    if (reason == CompanionClient.REASON_BYE) {
-                        // A hang-up, not a drop. Retrying would undo the
-                        // user's Disconnect on the computer within five
-                        // seconds, so this waits for the phone's Reconnect.
-                        hungUpByComputer = true
-                        Status.state = "Disconnected by the computer"
-                        updateNotification("Disconnected by the computer")
-                    } else if (reason == CompanionClient.REASON_DORMANT) {
-                        // The computer is switched off, not gone: keep looking
-                        // for it, slowly, so it comes back on its own when the
-                        // user switches it on.
-                        reconnectPolicy.onDormant()
-                        Status.state = "The computer is off · waiting"
-                        updateNotification("The computer is off · waiting")
-                        scheduleReconnect()
-                    } else {
-                        // A dropped link. If the computer keeps refusing, the
-                        // policy slows the pace on its own - it is probably
-                        // switched off and the phone never heard it say so.
-                        reconnectPolicy.onFailure()
-                        Status.state = "Disconnected · retrying"
-                        updateNotification("Disconnected · retrying")
-                        scheduleReconnect()
+                val next = settings.dialFailed(dial, reason)
+                gate.whileOpen {
+                    if (client === thisClient) {
+                        Log.i(TAG, "disconnected: $reason")
+                        stopDeviceInfoTimer()
+                        // Clearing the slot is what lets the reconnect loop (and
+                        // the Reconnect button) actually connect again: connect()
+                        // refuses to run while a client is still recorded.
+                        client = null
+                        Status.isConnected = false
+                        if (reason == CompanionClient.REASON_BYE) {
+                            // A hang-up, not a drop. Retrying would undo the
+                            // user's Disconnect on the computer within five
+                            // seconds, so this waits for the phone's Reconnect.
+                            hungUpByComputer = true
+                            Status.state = "Disconnected by the computer"
+                            updateNotification("Disconnected by the computer")
+                        } else if (reason == CompanionClient.REASON_DORMANT) {
+                            // The computer is switched off, not gone: keep looking
+                            // for it, slowly, so it comes back on its own when the
+                            // user switches it on.
+                            reconnectPolicy.onDormant()
+                            Status.state = "The computer is off · waiting"
+                            updateNotification("The computer is off · waiting")
+                            scheduleReconnect()
+                        } else {
+                            // A dropped link. If the computer keeps refusing, the
+                            // policy slows the pace on its own - it is probably
+                            // switched off and the phone never heard it say so.
+                            if (next.redials) reconnectPolicy.onFailure()
+                            Status.state = next.status
+                            updateNotification(next.status)
+                            // A refusal only the user can answer is not
+                            // retried: they scan or type a new code.
+                            if (next.redials) scheduleReconnect()
+                        }
                     }
                 }
             },
@@ -574,17 +694,16 @@ class CompanionService : Service() {
             onNotificationAction = { id, action ->
                 PhoneNotificationListener.handleRemote(id, action)
             },
-            onMediaCommand = { command, positionMs ->
-                mediaBridge?.command(command, positionMs)
+            onMediaCommand = { command, positionMs, pkg ->
+                mediaBridge?.command(command, positionMs, pkg)
             },
-            onMediaStateRequest = {
+            onMediaStateRequest = { perApp ->
                 // The desktop restarted or the link came back up: its player is
                 // empty. Retry the listener grant, then publish what is playing.
                 // This callback runs on the socket reader thread; the media
                 // session listener needs the main thread's Looper.
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    mediaBridge?.start()
-                    mediaBridge?.publish()
+                    mediaBridge?.onRequested(perApp)
                 }
             },
             onFileListRequest = { path ->
@@ -611,7 +730,15 @@ class CompanionService : Service() {
             },
         )
         client = thisClient
+        mediaBridge?.onDialling()
         thisClient.connect()
+    }
+
+    /** Drops the connection, if there is one, and dials again at once. */
+    private fun redial() = gate.whileOpen {
+        client?.let { closeOffMainThread(it::close) }
+        client = null
+        connect()
     }
 
     /**
@@ -661,19 +788,8 @@ class CompanionService : Service() {
         // A deliberate hang-up is not a drop: the loop stays off until the
         // user taps Reconnect.
         if (hungUpByComputer) return
-        if (reconnectRunnable != null) return
-        val now = System.currentTimeMillis()
-        if (now < reconnectAt) return
         // Fast for a dropped link, slow for a computer that is switched off.
-        val delay = reconnectPolicy.delayMs()
-        reconnectAt = now + delay
-
-        val runnable = Runnable {
-            reconnectRunnable = null
-            connect()
-        }
-        reconnectRunnable = runnable
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(runnable, delay)
+        gate.scheduleRetry(reconnectPolicy.delayMs()) { connect() }
     }
 
     /** Sends the clipboard to the computer, or queues it if not connected yet. */
@@ -793,10 +909,10 @@ class CompanionService : Service() {
     }
 
     /** Sends the now-playing state, or drops it when the session is down. */
-    private fun sendMediaState(payload: JSONObject): Boolean {
+    private fun sendMedia(type: String, payload: JSONObject): Boolean {
         val c = client
         if (c == null || !c.isReady) return false
-        return c.sendMessage(Protocol.TYPE_MEDIA_STATE, payload)
+        return c.sendMessage(type, payload)
     }
 
     /**
@@ -1011,9 +1127,11 @@ class CompanionService : Service() {
             return
         }
 
-        mirrorRequest = request
-        Status.state = "Waiting for screen-share permission"
-        askForScreenCapture()
+        gate.whileOpen {
+            mirrorRequest = request
+            Status.state = "Waiting for screen-share permission"
+            askForScreenCapture()
+        }
     }
 
     /** Puts the permission request in front of the user, by both routes. */
@@ -1079,8 +1197,14 @@ class CompanionService : Service() {
         )
         socket.connect()
 
-        if (!socket.awaitReady(VIDEO_READY_TIMEOUT_MS)) {
+        // Recorded before the gate is asked, so a switch-off either finds this
+        // connection to close or is seen here.
+        connectingVideo = socket
+        val usable = gate.isOpen && socket.awaitReady(VIDEO_READY_TIMEOUT_MS)
+        connectingVideo = null
+        if (!usable) {
             socket.close()
+            granted.stop()
             videoSocket = null
             mirrorRequest = null
             sendMirrorFailed("video-connect-failed")
@@ -1117,20 +1241,31 @@ class CompanionService : Service() {
             return
         }
 
-        videoSocket = socket
-        screenMirror = capturing
-
-        val manager2 = getSystemService(NotificationManager::class.java)
-        manager2?.cancel(MIRROR_NOTIFICATION_ID)
-        raiseForegroundWith(
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            "Mirroring the screen",
-            withStop = true,
-        )
-        registerScreenOff()
-        Status.mirroring = true
-        Status.state = "Mirroring the screen"
+        // Under stopMirror's lock: a switch-off during the start above either
+        // is seen here, or waits and then finds a complete mirror to stop.
+        val live = synchronized(this) {
+            val open = gate.isOpen
+            if (open) {
+                videoSocket = socket
+                screenMirror = capturing
+                getSystemService(NotificationManager::class.java)?.cancel(MIRROR_NOTIFICATION_ID)
+                raiseForegroundWith(
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                    "Mirroring the screen",
+                    withStop = true,
+                )
+                registerScreenOff()
+                Status.mirroring = true
+                Status.state = "Mirroring the screen"
+            }
+            open
+        }
+        if (!live) {
+            capturing.stop("requested")
+            socket.close()
+            return
+        }
 
         sendThread.execute {
             client?.sendMessage(
@@ -1179,7 +1314,8 @@ class CompanionService : Service() {
         if (tellComputer && wasMirroring) sendMirrorStopped(reason)
 
         capturing?.stop(reason)
-        socket?.close()
+        // Some of the triggers are on the main thread.
+        socket?.let { closeOffMainThread(it::close) }
         unregisterScreenOff()
 
         getSystemService(NotificationManager::class.java)?.cancel(MIRROR_NOTIFICATION_ID)
@@ -1215,11 +1351,15 @@ class CompanionService : Service() {
         text: String = "Connected to ${settings.host}",
         withStop: Boolean = false,
     ) {
+        gate.whileOpen { showForeground(type, buildNotification(text, withStop)) }
+    }
+
+    private fun showForeground(type: Int, notification: Notification) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, buildNotification(text, withStop), type)
+                startForeground(NOTIFICATION_ID, notification, type)
             } else {
-                startForeground(NOTIFICATION_ID, buildNotification(text, withStop))
+                startForeground(NOTIFICATION_ID, notification)
             }
         } catch (e: Exception) {
             Log.w(TAG, "could not raise the notification: ${e.message}")
@@ -1277,32 +1417,7 @@ class CompanionService : Service() {
      * a background service.
      */
     private fun goDormant() {
-        stopMirror("requested", tellComputer = false)
-
-        Status.isConnected = false
-        Status.mirroring = false
-        Status.state = "Off"
-
-        // The socket is closed off the main thread. Closing one there throws
-        // NetworkOnMainThreadException, which would leave the connection half
-        // open - the desktop would see the phone linger until the garbage
-        // collector got round to it.
-        val activeClient = client
-        client = null
-        sendThread.execute {
-            try {
-                activeClient?.close()
-            } catch (e: Exception) {
-                Log.w(TAG, "closing the connection failed: ${e.message}")
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
+        shutDown("Off")
         stopSelf()
     }
 
@@ -1393,6 +1508,7 @@ class CompanionService : Service() {
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setOngoing(true)
+            .setContentIntent(openAppIntent())
             .addAction(
                 Notification.Action.Builder(
                     Icon.createWithResource(this, R.drawable.ic_aplus_clipboard),
@@ -1414,6 +1530,31 @@ class CompanionService : Service() {
             )
         }
         return builder.build()
+    }
+
+    /**
+     * Tapping the notification itself opens the app.
+     *
+     * The same intent the launcher sends, so a task started from here is the
+     * one the launcher icon returns to. CLEAR_TOP with SINGLE_TOP hands the
+     * tap to the MainActivity that is already open: it uses the standard
+     * launch mode, which would otherwise stack a second one on top.
+     */
+    private fun openAppIntent(): PendingIntent {
+        val intent = Intent(this, com.aplusconnect.companion.MainActivity::class.java)
+            .setAction(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+        return PendingIntent.getActivity(
+            this,
+            5,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
     }
 
     /**
@@ -1453,8 +1594,10 @@ class CompanionService : Service() {
     }
 
     private fun updateNotification(text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager?.notify(NOTIFICATION_ID, buildNotification(text, withStop = screenMirror != null))
+        gate.whileOpen {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.notify(NOTIFICATION_ID, buildNotification(text, withStop = screenMirror != null))
+        }
     }
 
     internal fun cancelTransferHere(id: String) {
@@ -1557,6 +1700,7 @@ class CompanionService : Service() {
          */
         private const val MEDIA_SETTLE_MS = 1500L
 
+        @Volatile
         private var instance: CompanionService? = null
         private var lastSentHash: String? = null
 
@@ -1564,10 +1708,23 @@ class CompanionService : Service() {
         private val earlyNotifications = ArrayDeque<Pair<String, JSONObject>>()
 
         /**
+         * Why this phone may not talk to a computer right now, or null when it
+         * may. Every way into the service asks this first, so that nothing
+         * starts it, or queues for it, behind the user's back.
+         */
+        fun blockedReason(context: Context): String? {
+            val settings = CompanionSettings(context)
+            return serviceBlockedReason(settings.enabled, settings.host)
+        }
+
+        /**
          * Hands one notification to the service, starting it if it is not
          * running yet so that the queue has somewhere to live and flush from.
+         * While the phone is off it is dropped: what arrived then must not
+         * reach the computer later.
          */
         fun deliverNotification(context: Context, id: String, payload: JSONObject) {
+            if (blockedReason(context) != null) return
             val running = instance
             if (running != null) {
                 // onNotificationPosted is delivered on the main thread, and a
@@ -1586,6 +1743,7 @@ class CompanionService : Service() {
 
         /** Hands a notification removal to the service. */
         fun deliverNotificationRemoved(context: Context, id: String) {
+            if (blockedReason(context) != null) return
             val running = instance
             if (running != null) {
                 running.sendThread.execute { running.sendNotificationRemoved(id) }
@@ -1610,12 +1768,11 @@ class CompanionService : Service() {
             start(context)
         } else {
             Log.i(TAG, "switched off")
+            synchronized(earlyNotifications) { earlyNotifications.clear() }
+            Status.state = "Off"
             instance?.goDormant()
         }
     }
-
-    /** Whether this phone is allowed to talk to the computer at all. */
-    fun isEnabled(context: Context): Boolean = CompanionSettings(context).enabled
 
         /**
          * Starts the service, unless the kill switch says this phone is off.
@@ -1624,8 +1781,8 @@ class CompanionService : Service() {
          * foreground notification, nothing a user could mistake for "working".
          */
         fun start(context: Context) {
-            if (!CompanionSettings(context).enabled) {
-                Log.i(TAG, "not starting: the companion switch is off")
+            blockedReason(context)?.let { reason ->
+                Log.i(TAG, "not starting: $reason")
                 return
             }
             val intent = Intent(context, CompanionService::class.java).apply {
@@ -1644,16 +1801,17 @@ class CompanionService : Service() {
 
         /**
          * Hands the clipboard to the service, starting it if it is not
-         * running yet.
+         * running yet. False when it was not taken; [blockedReason] says why.
          */
-        fun deliverClipboard(context: Context, text: String) {
+        fun deliverClipboard(context: Context, text: String): Boolean {
+            if (blockedReason(context) != null) return false
             val running = instance
             if (running != null) {
                 // The Send Text and Paste buttons call this from the UI thread,
                 // and a socket write there throws NetworkOnMainThreadException
                 // and drops the connection. Sends run on the send thread.
                 running.sendThread.execute { running.send(text) }
-                return
+                return true
             }
             val intent = Intent(context, CompanionService::class.java)
                 .putExtra(EXTRA_CLIPBOARD, text)
@@ -1665,7 +1823,9 @@ class CompanionService : Service() {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "could not start the service: ${e.message}")
+                return false
             }
+            return true
         }
 
         /**
@@ -1674,6 +1834,7 @@ class CompanionService : Service() {
          * send thread and outlives the transparent share activity.
          */
         fun deliverSendFile(context: Context, uri: android.net.Uri) {
+            if (blockedReason(context) != null) return
             val running = instance
             if (running != null) {
                 running.fileThread.execute {
@@ -1760,9 +1921,7 @@ class CompanionService : Service() {
         fun reconnect(context: Context) {
             val running = instance
             if (running != null) {
-                running.client?.close()
-                running.client = null
-                running.connect()
+                running.redial()
             } else {
                 start(context)
             }
@@ -1854,17 +2013,21 @@ class CompanionService : Service() {
 
         /** Disconnects and stops the background service. */
         fun stop(context: Context) {
-            val running = instance
-            if (running != null) {
-                running.client?.close()
-                running.client = null
-                Status.isConnected = false
-                Status.state = "Stopped"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    running.stopForeground(STOP_FOREGROUND_REMOVE)
-                }
-                running.stopSelf()
-            }
+            val running = instance ?: return
+            running.shutDown("Stopped")
+            running.stopSelf()
+        }
+
+        /**
+         * Forgets the computer and hangs up on it.
+         *
+         * The connection goes first: one that is still being made could
+         * otherwise save the pairing again right after it was cleared.
+         */
+        fun forgetPairing(context: Context) {
+            stop(context)
+            synchronized(earlyNotifications) { earlyNotifications.clear() }
+            CompanionSettings(context).forget()
         }
 
         /** Streams a chosen file to the PC's Downloads directory over TLS. */

@@ -18,15 +18,19 @@ import org.json.JSONObject
  * that grant `start()` does nothing and the feature stays absent; the rest of
  * the app is unaffected.
  *
- * Every command goes to the session token captured when the state was produced.
- * The token changes when the user switches apps, so resolving "the current
- * session" at command time would pause whatever is playing now - not what the
- * user clicked. A token that has gone away means the command is dropped.
+ * Every app with a session in use is followed, and the computer shows each as a
+ * player of its own. A command names its app; if that app is gone, the command
+ * is dropped rather than given to another one.
+ *
+ * An older computer has a single player. For that one the phone picks one app,
+ * and a command goes to the app that was picked: see [MediaPolicy.Mode].
  */
 class MediaSessionBridge(
     private val context: Context,
     private val listener: ComponentName,
     private val send: (JSONObject) -> Boolean,
+    /** Tells the computer that the app with this package is done. */
+    private val sendOff: (pkg: String) -> Boolean,
 ) {
     data class MediaState(
         /** The player's identity on the computer: one player per package. */
@@ -40,7 +44,7 @@ class MediaSessionBridge(
         val durationMs: Long,
     )
 
-        /**
+    /**
      * Where publishing and the commands run.
      *
      * The session listener and the session callbacks are delivered on the
@@ -49,73 +53,159 @@ class MediaSessionBridge(
      * computer used to do. Everything that touches the socket goes through
      * this thread instead.
      */
-    private val work = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "companion-media-work").apply { isDaemon = true }
-    }
+    private val work = quietWorker("companion-media-work")
 
     private var manager: MediaSessionManager? = null
-    private var controller: MediaController? = null
 
-    /** The track whose cover was already delivered; the cover goes once per track. */
-    private var lastCoverKey: String? = null
+    /** One app's session, and what the computer has been told about it. */
+    private inner class Player(val controller: MediaController) {
+        val pkg: String = controller.packageName
 
-    /**
-     * A track the phone has looked for a cover for and told the computer about.
-     *
-     * Only the *announcement* is once per track: the search itself is retried,
-     * because a player often attaches its artwork a second or two after the
-     * track starts.
-     */
-    private var lastCoverMissKey: String? = null
+        /** The track whose cover was already delivered; the cover goes once per track. */
+        var lastCoverKey: String? = null
+
+        /**
+         * A track the phone has looked for a cover for and told the computer about.
+         *
+         * Only the *announcement* is once per track: the search itself is retried,
+         * because a player often attaches its artwork a second or two after the
+         * track starts.
+         */
+        var lastCoverMissKey: String? = null
+
+        /** The track whose cover is in hand, waiting to be delivered. */
+        var pendingCoverKey: String? = null
+
+        /** When the last cover attempt was made, and for which track. */
+        var lastCoverAttemptAt = 0L
+        var lastCoverAttemptKey: String? = null
+
+        /** Where we last told the session to seek, until the session agrees. */
+        var seekTargetMs: Long? = null
+        var seekTargetAt = 0L
+
+        /** Whether the computer has a player for this app. */
+        @Volatile
+        var shown = false
+
+        /** Whether the last look at the sessions still found this one in use. */
+        @Volatile
+        var listed = true
+
+        /** Only the ticker touches it. */
+        val quiet = QuietSpell(IDLE_GRACE_MS)
+
+        /** Publish as soon as the session itself changes. */
+        private val callback = object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                publish(this@Player)
+                // Who plays has changed, so the one to follow may have too.
+                rescan()
+            }
+
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                // This may be the artwork arriving late. A paused app has no
+                // tick to look again later, so the look must not wait.
+                work.execute { lastCoverAttemptKey = null }
+                publish(this@Player)
+            }
+        }
+
+        fun watch() {
+            try {
+                controller.registerCallback(callback, android.os.Handler(android.os.Looper.getMainLooper()))
+            } catch (e: Exception) {
+                Log.w(TAG, "could not watch the session of $pkg: ${e.message}")
+            }
+        }
+
+        fun unwatch() {
+            try {
+                controller.unregisterCallback(callback)
+            } catch (e: Exception) {
+                Log.w(TAG, "could not stop watching the session of $pkg: ${e.message}")
+            }
+        }
+
+        val isPlaying: Boolean
+            get() = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+
+        /** The computer has no cover from this player (any more). */
+        fun forgetCover() {
+            lastCoverKey = null
+            pendingCoverKey = null
+            lastCoverMissKey = null
+            lastCoverAttemptKey = null
+            lastCoverAttemptAt = 0L
+        }
+    }
+
+    /** The followed apps by package. Replaced as a whole, under this object's lock. */
+    @Volatile
+    private var players: Map<String, Player> = emptyMap()
+
+    /** The one an older computer is shown. */
+    @Volatile
+    private var chosen: Player? = null
 
     /** The package of the player last published, which the idle message names. */
     private var lastPublishedPkg: String = ""
 
-    /** The track whose cover is in hand, waiting to be delivered. */
-    private var pendingCoverKey: String? = null
-
-    /**
-     * The track whose placeholder (the playing app's own icon) was sent.
-     *
-     * Kept apart from [lastCoverKey] on purpose: a placeholder must not count
-     * as the track's cover, or the real artwork would never replace it.
-     */
-    private var lastPlaceholderKey: String? = null
-
-    /** When nothing worth showing started, and whether we already said so. */
-    private var quietSince = 0L
+    /** Nothing worth showing on an older computer, and whether we said so. */
+    private val quiet = QuietSpell(IDLE_GRACE_MS)
     private var idlePublished = false
+    @Volatile
     private var lastRescanAt = 0L
 
-    /** Where we last told the session to seek, until the session agrees. */
-    private var seekTargetMs: Long? = null
-    private var seekTargetAt = 0L
+    /** When the computer connected, and what it asked for since. */
+    @Volatile
+    private var connectedAt: Long? = null
+    @Volatile
+    private var askedPerApp: Boolean? = null
 
-    /** When the last cover attempt was made, and for which track. */
-    private var lastCoverAttemptAt = 0L
-    private var lastCoverAttemptKey: String? = null
+    private val mode: MediaPolicy.Mode
+        get() = MediaPolicy.mode(askedPerApp, connectedAt?.let { android.os.SystemClock.elapsedRealtime() - it })
 
     @Volatile
     private var running = false
     private var ticker: Thread? = null
 
     private val sessionsChanged =
-        MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            adopt(choose(controllers))
-        }
+        MediaSessionManager.OnActiveSessionsChangedListener { controllers -> adopt(controllers) }
 
     /**
-     * Publish as soon as the session itself changes, and re-choose what to
-     * follow: a player that pauses hands over to whatever else is playing.
+     * A new connection is being made, perhaps to another version of the computer.
+     *
+     * Before it is up, not after: what the last computer asked for must not
+     * shape the first thing this one is sent.
      */
-    private val controllerCallback = object : MediaController.Callback() {
-        override fun onPlaybackStateChanged(state: PlaybackState?) {
-            rescan()
-        }
+    fun onDialling() {
+        connectedAt = null
+        askedPerApp = null
+    }
 
-        override fun onMetadataChanged(metadata: MediaMetadata?) {
-            publish()
+    /** A computer connected. It has no players yet, and has not said how many it can show. */
+    fun onConnected() {
+        connectedAt = android.os.SystemClock.elapsedRealtime()
+        startOver()
+    }
+
+    /** The computer wants to know what plays, as one player or as one per app. */
+    fun onRequested(perApp: Boolean) {
+        askedPerApp = perApp
+        startOver()
+    }
+
+    /** Publishes everything again, covers included: the computer's players are empty. */
+    private fun startOver() {
+        start()
+        work.execute {
+            players.values.forEach {
+                it.forgetCover()
+                it.shown = false
+            }
         }
+        publish()
     }
 
     fun start() {
@@ -126,7 +216,7 @@ class MediaSessionBridge(
             sessions.addOnActiveSessionsChangedListener(sessionsChanged, listener)
             manager = sessions
             running = true
-            adopt(choose(sessions.getActiveSessions(listener)))
+            adopt(sessions.getActiveSessions(listener))
         } catch (e: SecurityException) {
             // No notification access: this feature simply is not available.
             Log.i(TAG, "no notification access; playback control stays off")
@@ -139,35 +229,25 @@ class MediaSessionBridge(
         startTicker()
     }
 
+    @Synchronized
     fun stop() {
         running = false
         work.shutdown()
         ticker?.interrupt()
         ticker = null
-        try {
-            controller?.unregisterCallback(controllerCallback)
-        } catch (e: Exception) {
-            Log.w(TAG, "could not stop watching the session: ${e.message}")
-        }
+        players.values.forEach { it.unwatch() }
+        players = emptyMap()
+        chosen = null
         try {
             manager?.removeOnActiveSessionsChangedListener(sessionsChanged)
         } catch (e: Exception) {
             Log.w(TAG, "could not stop watching the media sessions: ${e.message}")
         }
         manager = null
-        controller = null
-        lastCoverKey = null
-    }
-
-    /** A session worth showing: it is playing, or it is paused mid-track. */
-    private fun choose(controllers: List<MediaController>?): MediaController? {
-        if (controllers.isNullOrEmpty()) return null
-        val index = chooseIndex(controllers.map { it.playbackState?.state })
-        return index?.let { controllers[it] }
     }
 
     /**
-     * Looks at the active sessions again and follows the right one.
+     * Looks at the active sessions again and follows the ones in use.
      *
      * The system only announces a *change to the set* of sessions. A player
      * that was already active and merely starts playing - which is exactly what
@@ -183,40 +263,78 @@ class MediaSessionBridge(
             Log.w(TAG, "could not list the media sessions: ${e.message}")
             return
         }
-        adopt(choose(active))
+        adopt(active)
     }
 
-    private fun adopt(next: MediaController?) {
-        if (next !== controller) {
-            try {
-                controller?.unregisterCallback(controllerCallback)
-            } catch (e: Exception) {
-                Log.w(TAG, "could not stop watching the old session: ${e.message}")
-            }
-            controller = next
-            try {
-                next?.registerCallback(controllerCallback)
-            } catch (e: Exception) {
-                Log.w(TAG, "could not watch the new session: ${e.message}")
+    /** Shares [stop]'s lock, so the ticker cannot follow a session after it. */
+    @Synchronized
+    private fun adopt(controllers: List<MediaController>?) {
+        if (!running) return
+        val sessions = controllers.orEmpty()
+        val states = sessions.map { it.playbackState?.state }
+        val inUse = MediaPolicy.pickPerApp(sessions.map { it.packageName }.zip(states)).map { sessions[it] }
+
+        val before = players
+        val next = LinkedHashMap<String, Player>()
+        val added = mutableListOf<Player>()
+        for (session in inUse) {
+            val known = before[session.packageName]
+            // The system hands out new controllers at every look; the token is
+            // what says whether it is still the same session.
+            if (known != null && known.controller.sessionToken == session.sessionToken) {
+                known.listed = true
+                next[known.pkg] = known
+            } else {
+                known?.unwatch()
+                val player = Player(session)
+                // The computer keeps the app's player; only the session is new.
+                player.shown = known?.shown == true
+                player.watch()
+                next[player.pkg] = player
+                added += player
             }
         }
-        publish()
+        // An app that is gone keeps its place until the ticker has told the
+        // computer, which it does after a moment's grace.
+        for (player in before.values) {
+            if (player.pkg in next) continue
+            player.listed = false
+            next[player.pkg] = player
+        }
+        players = next
+
+        val pick = chooseIndex(states)?.let { next[sessions[it].packageName] }
+        if (pick !== chosen) {
+            chosen = pick
+            // The older computer's one player shows another app's cover now.
+            if (mode != MediaPolicy.Mode.PerApp && pick != null) work.execute { pick.forgetCover() }
+        }
+
+        if (mode == MediaPolicy.Mode.PerApp) added.forEach { publish(it) } else chosen?.let { publish(it) }
+    }
+
+    /** Stops following an app that is gone. */
+    @Synchronized
+    private fun drop(player: Player) {
+        if (player.listed || players[player.pkg] !== player) return
+        player.unwatch()
+        players = players - player.pkg
     }
 
     /** The state right now, or null when nothing worth showing is playing. */
-    fun currentState(): MediaState? {
-        val c = controller ?: return null
+    private fun stateOf(player: Player): MediaState? {
+        val c = player.controller
         val metadata = c.metadata ?: return null
         val playback = c.playbackState
 
         return toMediaState(
-            pkg = c.packageName,
-            app = label(c.packageName),
+            pkg = player.pkg,
+            app = label(player.pkg),
             title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty(),
             artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty(),
             album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty(),
             playing = playback?.state == PlaybackState.STATE_PLAYING,
-            position = currentPositionMs(playback),
+            position = currentPositionMs(player, playback),
             duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION),
         )
     }
@@ -229,7 +347,7 @@ class MediaSessionBridge(
      * session can go on reporting a stale zero for a while, so the target we
      * seeked to is used until the session catches up with it.
      */
-    private fun currentPositionMs(playback: PlaybackState?): Long {
+    private fun currentPositionMs(player: Player, playback: PlaybackState?): Long {
         if (playback == null) return 0
         val now = android.os.SystemClock.elapsedRealtime()
         val sessionPosition = playback.position
@@ -240,31 +358,44 @@ class MediaSessionBridge(
             position = sessionPosition + (now - updatedAt)
         }
 
-        val target = seekTargetMs
+        val target = player.seekTargetMs
         if (target != null) {
-            val ours = target + (now - seekTargetAt)
-            if (now - seekTargetAt < SEEK_WINDOW_MS && position < ours) {
+            val ours = target + (now - player.seekTargetAt)
+            if (now - player.seekTargetAt < SEEK_WINDOW_MS && position < ours) {
                 // The session has not caught up with the seek yet: a session
                 // often reports a reset position for a moment after one, and
                 // publishing that would send the shell's clock back to zero.
                 position = ours
             } else {
-                seekTargetMs = null
+                player.seekTargetMs = null
             }
         }
         return position
     }
 
-    /** Sends the current state, when there is one worth sending. */
-    fun publish() {
-        // Never on the caller's thread: the callers are the main thread.
-        work.execute { publishNow() }
+    /** Sends every state the computer can show. */
+    private fun publish() {
+        when (mode) {
+            MediaPolicy.Mode.PerApp -> players.values.forEach { publish(it) }
+            else -> chosen?.let { publish(it) }
+        }
     }
 
-    private fun publishNow() {
-        val state = currentState() ?: return
+    /** Sends the state of one app, when there is one worth sending. */
+    private fun publish(player: Player) {
+        // Never on the caller's thread: the callers are the main thread.
+        work.execute { publishNow(player) }
+    }
+
+    private fun publishNow(player: Player) {
+        val perApp = when (mode) {
+            MediaPolicy.Mode.Waiting -> return
+            MediaPolicy.Mode.Single -> if (player !== chosen) return else false
+            MediaPolicy.Mode.PerApp -> if (!player.listed || players[player.pkg] !== player) return else true
+        }
+        val state = stateOf(player) ?: return
         lastPublishedPkg = state.pkg
-        val cover = encodeArt()
+        val cover = encodeArt(player)
         val payload = FeaturePayloads.mediaState(
             pkg = state.pkg,
             app = state.app,
@@ -276,16 +407,18 @@ class MediaSessionBridge(
             durationMs = state.durationMs,
             art = (cover as? Cover.Ready)?.base64,
             artCleared = cover is Cover.None,
+            perApp = perApp,
         )
 
         val sent = send(payload)
+        if (sent) player.shown = true
         // Only a cover that actually reached the computer counts as delivered.
         // Marking it sent while the computer was still connecting would leave
         // that track without art for its whole length. A placeholder does not
         // count: real art must still be able to replace it.
         if (sent && cover is Cover.Ready && cover.real) {
-            lastCoverKey = pendingCoverKey
-            Log.i(TAG, "sent the cover for $pendingCoverKey")
+            player.lastCoverKey = player.pendingCoverKey
+            Log.i(TAG, "sent the cover for ${player.pendingCoverKey}")
         }
     }
 
@@ -310,12 +443,7 @@ class MediaSessionBridge(
         )
         if (send(payload)) {
             // Whatever plays next is a new panel, cover included.
-            lastCoverKey = null
-            pendingCoverKey = null
-            lastPlaceholderKey = null
-            lastCoverMissKey = null
-            lastCoverAttemptKey = null
-            lastCoverAttemptAt = 0L
+            players.values.forEach { it.forgetCover() }
         }
     }
 
@@ -332,8 +460,8 @@ class MediaSessionBridge(
      *    not marked as the track's cover, so real artwork still replaces it;
      *  - nothing new: send nothing.
      */
-    private fun encodeArt(): Cover {
-        val metadata = controller?.metadata ?: return Cover.None
+    private fun encodeArt(player: Player): Cover {
+        val metadata = player.controller.metadata ?: return Cover.None
         val key = "${metadata.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()}|" +
             "${metadata.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()}|" +
             "${metadata.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()}"
@@ -345,36 +473,35 @@ class MediaSessionBridge(
         val now = System.currentTimeMillis()
         if (!CoverPolicy.shouldLook(
                 key = key,
-                deliveredKey = lastCoverKey,
-                attemptKey = lastCoverAttemptKey,
-                lastAttemptAt = lastCoverAttemptAt,
+                deliveredKey = player.lastCoverKey,
+                attemptKey = player.lastCoverAttemptKey,
+                lastAttemptAt = player.lastCoverAttemptAt,
                 now = now,
                 retryMs = COVER_RETRY_MS,
             )
         ) {
             return Cover.Unchanged
         }
-        lastCoverAttemptAt = now
-        lastCoverAttemptKey = key
+        player.lastCoverAttemptAt = now
+        player.lastCoverAttemptKey = key
 
         val artwork = coverBitmap(metadata)
         if (artwork != null) {
-            pendingCoverKey = key
+            player.pendingCoverKey = key
             return encodeJpeg(artwork)?.let { Cover.Ready(it, real = true) } ?: Cover.Unchanged
         }
 
-        val icon = appIcon(controller?.packageName.orEmpty())
+        val icon = appIcon(player.pkg)
         if (icon != null) {
             Log.i(TAG, "no cover for this track; using the app's icon")
-            lastPlaceholderKey = key
             return encodeJpeg(icon)?.let { Cover.Ready(it, real = false) } ?: Cover.Unchanged
         }
 
         // Looked, and there is nothing - not even an icon. The computer is told
         // so once, which is what stops it from keeping the previous track's
         // cover; saying it again on every retry would be noise.
-        if (!CoverPolicy.shouldAnnounceMiss(key, lastCoverMissKey)) return Cover.Unchanged
-        lastCoverMissKey = key
+        if (!CoverPolicy.shouldAnnounceMiss(key, player.lastCoverMissKey)) return Cover.Unchanged
+        player.lastCoverMissKey = key
         return Cover.None
     }
 
@@ -489,19 +616,21 @@ class MediaSessionBridge(
     }
 
     /**
-     * Runs one command against the session the state was produced for. An
-     * unknown command, or a session that has gone away, is ignored.
+     * Runs one command against the app [pkg], or, for an older computer that
+     * names none, against the app it is shown. An unknown command, or an app
+     * that has gone away, is ignored.
      */
-    fun command(command: String, positionMs: Long?) {
+    fun command(command: String, positionMs: Long?, pkg: String?) {
         // A transport control call is a binder call into the player, which can
         // take a while. Doing it on the reader thread would stop the phone
         // answering the computer's pings, and the computer would drop the link.
-        work.execute { commandNow(command, positionMs) }
+        work.execute { commandNow(command, positionMs, pkg) }
     }
 
-    private fun commandNow(command: String, positionMs: Long?) {
+    private fun commandNow(command: String, positionMs: Long?, pkg: String?) {
+        val player = (if (pkg.isNullOrEmpty()) chosen else players[pkg]) ?: return
         val controls = try {
-            controller?.transportControls
+            player.controller.transportControls
         } catch (e: Exception) {
             Log.w(TAG, "could not reach the session: ${e.message}")
             return
@@ -510,7 +639,7 @@ class MediaSessionBridge(
             when (command) {
                 "play" -> controls.play()
                 "pause" -> controls.pause()
-                "toggle" -> if (controller?.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                "toggle" -> if (player.isPlaying) {
                     controls.pause()
                 } else {
                     controls.play()
@@ -521,8 +650,8 @@ class MediaSessionBridge(
                 "seek" -> if (positionMs != null) {
                     // The session may report a stale position for a moment
                     // after a seek, so remember where we sent it.
-                    seekTargetMs = positionMs
-                    seekTargetAt = android.os.SystemClock.elapsedRealtime()
+                    player.seekTargetMs = positionMs
+                    player.seekTargetAt = android.os.SystemClock.elapsedRealtime()
                     controls.seekTo(positionMs)
                 } else {
                     Log.i(TAG, "ignoring a seek without a position")
@@ -545,20 +674,7 @@ class MediaSessionBridge(
                 }
                 if (!running) return@Thread
 
-                if (controller?.playbackState?.state == PlaybackState.STATE_PLAYING) {
-                    // The position only moves while playing, so only then is a
-                    // per-second update worth the traffic.
-                    quietSince = 0L
-                    idlePublished = false
-                    publish()
-                } else {
-                    // Nothing of ours is playing. Another app may have just
-                    // started one, and the system does not announce that when
-                    // the session was already active - which is exactly how an
-                    // in-app YouTube video used to be missed.
-                    if (System.currentTimeMillis() - lastRescanAt >= IDLE_RESCAN_MS) rescan()
-                    settleQuietly()
-                }
+                if (mode == MediaPolicy.Mode.PerApp) tickPerApp() else tickSingle()
             }
         }, "companion-media").apply {
             isDaemon = true
@@ -566,32 +682,69 @@ class MediaSessionBridge(
         }
     }
 
-    /**
-     * After a moment of nothing playing, tells the computer so.
-     *
-     * The grace period is what stops a track change, or a pause followed at
-     * once by another app, from making the shell's panel flicker away and back.
-     */
-    private fun settleQuietly() {
-        if (worthShowing()) {
-            quietSince = 0L
-            idlePublished = false
-            return
-        }
-        val now = System.currentTimeMillis()
-        if (quietSince == 0L) {
-            quietSince = now
-            return
-        }
-        if (idlePublished || now - quietSince < IDLE_GRACE_MS) return
-        idlePublished = true
-        work.execute { publishIdleNow() }
+    private fun rescanIfDue() {
+        if (System.currentTimeMillis() - lastRescanAt >= IDLE_RESCAN_MS) rescan()
     }
 
-    /** Whether there is a track worth drawing: playing or paused, with text. */
-    private fun worthShowing(): Boolean {
-        val current = controller ?: return false
-        return isWorthShowing(current.playbackState?.state, currentState() != null)
+    /**
+     * One second for a computer with a player per app.
+     *
+     * Only what plays moves its clock, so only that is sent every second; a
+     * paused app costs nothing until something about it changes.
+     */
+    private fun tickPerApp() {
+        // An app whose session was already there and merely starts playing is
+        // not announced by the system, whatever else is playing meanwhile.
+        rescanIfDue()
+        val now = System.currentTimeMillis()
+        for (player in players.values) {
+            if (player.listed && player.isPlaying) publish(player)
+            val present = player.listed && stateOf(player) != null
+            if (!player.quiet.isOver(present, now)) continue
+            if (player.shown) work.execute { withdrawNow(player) } else drop(player)
+        }
+    }
+
+    /** Tells the computer that an app is done. */
+    private fun withdrawNow(player: Player) {
+        if (!player.shown || players[player.pkg] !== player) return
+        // It came back while this was waiting its turn.
+        if (player.listed && stateOf(player) != null) return
+        // Not sent means not connected, and then the computer has no player.
+        sendOff(player.pkg)
+        player.shown = false
+        player.forgetCover()
+        drop(player)
+    }
+
+    /** One second for an older computer, which is shown one app. */
+    private fun tickSingle() {
+        val current = chosen
+        if (current != null && current.isPlaying) {
+            // The position only moves while playing, so only then is a
+            // per-second update worth the traffic.
+            quiet.isOver(true, System.currentTimeMillis())
+            idlePublished = false
+            publish(current)
+            return
+        }
+        // Nothing of ours is playing. Another app may have just started one,
+        // and the system does not announce that when the session was already
+        // active - which is exactly how an in-app YouTube video used to be
+        // missed.
+        rescanIfDue()
+        for (player in players.values) if (!player.listed) drop(player)
+        val now = System.currentTimeMillis()
+        val showing = chosen
+        val present = showing != null &&
+            isWorthShowing(showing.controller.playbackState?.state, stateOf(showing) != null)
+        if (!quiet.isOver(present, now)) {
+            if (present) idlePublished = false
+            return
+        }
+        if (idlePublished || mode != MediaPolicy.Mode.Single) return
+        idlePublished = true
+        work.execute { publishIdleNow() }
     }
 
     private fun label(pkg: String): String = try {

@@ -2,8 +2,11 @@ package com.aplusconnect.companion.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.aplusconnect.companion.net.AfterFailure
+import com.aplusconnect.companion.net.CompanionClient
+import com.aplusconnect.companion.net.Dial
 import com.aplusconnect.companion.protocol.Pairing
-import org.json.JSONArray
+import com.aplusconnect.companion.protocol.Protocol
 import org.json.JSONObject
 
 /** One item in the phone's synced clipboard history. */
@@ -105,9 +108,76 @@ class CompanionSettings(context: Context) {
     val isPaired: Boolean
         get() = sharedSecret.isNotEmpty()
 
-    /** Forgets the pairing, so the next connection pairs again with the code. */
-    fun clearSecret() {
-        prefs.edit().remove(KEY_SECRET).apply()
+    /**
+     * The user gave a new pairing code, so the next connection pairs with it.
+     *
+     * Holding a secret already must not prevent that: the computer may have
+     * forgotten this phone, or hold a secret from a pairing whose answer never
+     * arrived, and it only learns a new one when it is sent with a valid code.
+     */
+    fun requestPairing(code: String) {
+        offered = null
+        prefs.edit()
+            .putString(KEY_CODE, code)
+            .putBoolean(KEY_PAIRING_REQUESTED, code.isNotEmpty())
+            .apply()
+    }
+
+    /**
+     * What to dial with, or null when only the user can go on, by pairing.
+     *
+     * A code goes out only for the pairing the user asked for. Until that has
+     * an answer the same new secret is offered on every attempt: if the
+     * computer did accept it and the answer was lost, it recognises the secret
+     * although the code is used up by then.
+     */
+    fun nextDial(): Dial? {
+        if (prefs.getBoolean(KEY_PAIRING_REQUESTED, false)) {
+            val code = pairingCode
+            val offer = offered?.takeIf { it.code == code }
+                ?: Dial(newSecret(), code, offers = true).also { offered = it }
+            return offer
+        }
+        return sharedSecret.takeIf { it.isNotEmpty() }?.let { Dial(it, code = "", offers = false) }
+    }
+
+    /** The computer accepted the pairing made with [dial]. */
+    fun pairingAccepted(dial: Dial) {
+        sharedSecret = dial.secret
+        endPairingRequest(dial)
+    }
+
+    /** A dial ended: updates what the phone remembers, and says what is next. */
+    fun dialFailed(dial: Dial, reason: String): AfterFailure {
+        val refused = reason.startsWith(CompanionClient.REASON_REFUSED)
+        if (dial.offers) {
+            // No answer leaves the request standing, so it is tried again.
+            if (!refused) return AfterFailure.Retry
+            endPairingRequest(dial)
+            return if (sharedSecret.isEmpty()) AfterFailure.CodeRefused else AfterFailure.RetryOldPairing
+        }
+        if (listOf("auth-failed", "fingerprint", "cert").any { reason.contains(it) }) {
+            // The computer does not accept this secret any more. Only the one
+            // it refused is forgotten; a newer pairing may have replaced it.
+            if (sharedSecret == dial.secret) prefs.edit().remove(KEY_SECRET).apply()
+            return AfterFailure.NotRecognised
+        }
+        // Said to a phone the computer has no record of. The secret stays: this
+        // alone is no proof that it is worthless.
+        if (refused && reason.contains(Protocol.REASON_BAD_CODE)) return AfterFailure.NotRecognised
+        return AfterFailure.Retry
+    }
+
+    /** Unless the user has entered another code since. */
+    private fun endPairingRequest(dial: Dial) {
+        if (pairingCode != dial.code) return
+        offered = null
+        prefs.edit().remove(KEY_PAIRING_REQUESTED).apply()
+    }
+
+    private fun newSecret(): String {
+        val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        return java.util.Base64.getEncoder().encodeToString(bytes)
     }
 
     /** The paired computer, or null when this phone is not paired yet. */
@@ -133,37 +203,51 @@ class CompanionSettings(context: Context) {
         pairing = Pairing(pcId, fingerprint)
     }
 
+    /**
+     * Forgets the computer: who it is, where it is, and the secret and code
+     * shared with it. Without the address the phone has nothing to dial, so it
+     * waits for a new QR code instead of pairing itself again.
+     */
     fun forget() {
-        pairing = null
+        offered = null
+        prefs.edit()
+            .remove(KEY_PC_ID)
+            .remove(KEY_FINGERPRINT)
+            .remove(KEY_PC_NAME)
+            .remove(KEY_HOST)
+            .remove(KEY_SECRET)
+            .remove(KEY_CODE)
+            .remove(KEY_PAIRING_REQUESTED)
+            .apply()
     }
 
-    fun getHistory(): List<ClipHistoryEntry> {
-        val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
-        return try {
-            val array = JSONArray(raw)
-            (0 until array.length()).map { i ->
-                ClipHistoryEntry.fromJson(array.getJSONObject(i))
-            }
-        } catch (_: Exception) {
-            emptyList()
+    /**
+     * Reads and parses the clipboard history. Up to 50 clips of any length, so
+     * call it off the UI thread, and only when [historyVersion] has moved.
+     */
+    fun historySnapshot(): ClipHistorySnapshot {
+        val version: Int
+        val raw: String?
+        synchronized(historyLock) {
+            version = historyVersion
+            raw = prefs.getString(KEY_HISTORY, null)
+        }
+        return ClipHistorySnapshot(version, ClipHistoryRules.decode(raw))
+    }
+
+    fun addHistory(entry: ClipHistoryEntry) {
+        synchronized(historyLock) {
+            val current = ClipHistoryRules.decode(prefs.getString(KEY_HISTORY, null))
+            val next = ClipHistoryRules.add(current, entry) ?: return
+            prefs.edit().putString(KEY_HISTORY, ClipHistoryRules.encode(next)).apply()
+            historyVersion++
         }
     }
 
-    @Synchronized
-    fun addHistory(entry: ClipHistoryEntry) {
-        val current = getHistory().toMutableList()
-        // Deduplicate recent if same text
-        if (current.isNotEmpty() && current.first().text == entry.text) return
-        current.add(0, entry)
-        while (current.size > 50) current.removeAt(current.size - 1)
-        val array = JSONArray()
-        for (item in current) array.put(item.toJson())
-        prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
-    }
-
-    @Synchronized
-    fun clearHistory() {
+    /** Clears the history and returns the empty state, ready to show. */
+    fun clearHistory(): ClipHistorySnapshot = synchronized(historyLock) {
         prefs.edit().remove(KEY_HISTORY).apply()
+        ClipHistorySnapshot(++historyVersion, emptyList())
     }
 
     /** Appearance: "system", "light" or "dark". Local to the phone; no protocol change. */
@@ -195,10 +279,30 @@ class CompanionSettings(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC, value).apply()
 
     companion object {
+        /**
+         * The new secret of a pairing that has no answer yet. In memory only:
+         * it is saved once the computer accepts it. Shared, because the
+         * activity and the service each have their own CompanionSettings.
+         */
+        @Volatile
+        private var offered: Dial? = null
+
+        /**
+         * Shared by every instance: the service and the UI each have their own,
+         * over the same stored history.
+         */
+        private val historyLock = Any()
+
+        /** Bumped whenever the clipboard history changes, so the UI re-reads it. */
+        @Volatile
+        var historyVersion: Int = 0
+            private set
+
         private const val KEY_HOST = "host"
         private const val KEY_ENABLED = "enabled"
         private const val KEY_PORT = "port"
         private const val KEY_CODE = "code"
+        private const val KEY_PAIRING_REQUESTED = "pairing_requested"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_SECRET = "shared_secret"

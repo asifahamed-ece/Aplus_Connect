@@ -25,6 +25,7 @@ const { EventEmitter } = require('events');
 const execAsync = promisify(exec);
 
 const dbus = require('dbus-next');
+const { sessionBus } = require('./session-bus');
 const { Interface } = dbus.interface;
 const { DesktopNotify } = require('./desktop-notify');
 
@@ -193,7 +194,7 @@ class DesktopSendService extends EventEmitter {
     this.started = true;
 
     try {
-      this.bus = dbus.sessionBus();
+      this.bus = sessionBus();
       this.bus.on('error', (err) => console.error('[desktop-send] bus error:', err.message));
 
       this.iface = new SendInterface(this);

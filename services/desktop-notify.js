@@ -21,6 +21,7 @@ const { execFile } = require('child_process');
 const { EventEmitter } = require('events');
 
 const dbus = require('dbus-next');
+const { sessionBus } = require('./session-bus');
 const { Variant } = dbus;
 
 const BUS_NAME = 'org.freedesktop.Notifications';
@@ -64,7 +65,7 @@ class DesktopNotify extends EventEmitter {
     // -1 is the daemon's own default lifetime; the drawer decides.
     this.timeout = options.timeout ?? -1;
     this.daemon = options.daemon || null;
-    this.busFactory = options.busFactory || (() => dbus.sessionBus());
+    this.busFactory = options.busFactory || (() => sessionBus());
     this.notifySend = options.notifySend || notifySend;
     /** Our notification key -> the daemon's id, so a repeat can replace it. */
     this.ids = new Map();

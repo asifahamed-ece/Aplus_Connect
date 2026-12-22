@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -54,12 +56,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as DrawSize
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -156,6 +162,53 @@ internal fun AplusCard(
         m = m.clickable(interactionSource = source, indication = androidx.compose.material3.ripple(), onClickLabel = onClickLabel, onClick = onClick)
     }
     Column(modifier = m.padding(padding), content = content)
+}
+
+/**
+ * One row of an [AplusCard] whose rows are separate lazy list items. Stacked
+ * without gaps, the slices look like a single card: only the [first] is
+ * rounded and padded at the top, and only the [last] at the bottom.
+ */
+@Composable
+internal fun AplusCardSlice(
+    first: Boolean,
+    last: Boolean,
+    padding: PaddingValues,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val divider = AplusTheme.colors.divider
+    val top = if (first) Radius.lg else 0.dp
+    val bottom = if (last) Radius.lg else 0.dp
+    val direction = LocalLayoutDirection.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom))
+            .cardGlass()
+            .drawWithContent {
+                drawContent()
+                // The whole card's outline, running past the open ends, where
+                // the clip above cuts it off.
+                val stroke = 1.dp.toPx()
+                val radius = Radius.lg.toPx()
+                val y0 = if (first) stroke / 2 else -2 * radius
+                val y1 = if (last) size.height - stroke / 2 else size.height + 2 * radius
+                drawRoundRect(
+                    color = divider,
+                    topLeft = Offset(stroke / 2, y0),
+                    size = DrawSize(size.width - stroke, y1 - y0),
+                    cornerRadius = CornerRadius(radius - stroke / 2),
+                    style = Stroke(stroke),
+                )
+            }
+            .padding(
+                start = padding.calculateStartPadding(direction),
+                top = if (first) padding.calculateTopPadding() else 0.dp,
+                end = padding.calculateEndPadding(direction),
+                bottom = if (last) padding.calculateBottomPadding() else 0.dp,
+            ),
+        content = content,
+    )
 }
 
 /** A sentence-case section header (§3: no all-caps). */

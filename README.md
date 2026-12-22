@@ -19,12 +19,30 @@ It talks to the phone two ways, and you can use either or both.
   read-only, download single or multiple files, and push files to it.
 - **Clipboard sync** — bidirectional, background, no tap required on the
   companion path.
-- **Media control** — the phone's current player is published as an MPRIS
-  player, so the shell's media widget can pause, skip, and seek it.
+- **A media player for every phone app** — YT Music, a browser and a video app
+  each get their own MPRIS player, with its own track, cover and controls, much
+  like KDE Connect. Paused apps stay listed, so you can go back to them.
 - **Pairing** — by QR code or address + one-time code, with certificate pinning.
+  A code works only while it is on screen, and five wrong tries cancel it.
 - **Kill switch** — turn the companion off on either side; the choice is
-  remembered and the other side is told why.
+  remembered and the other side is told why. Off on the phone means off: no
+  retries, no background service, no notification.
+- **Status notification** — shows the connection state on the phone; tap it to
+  open the app.
 - **Tray app** — closing the window hides to the tray instead of quitting.
+
+### New in 1.1.7
+
+- One media player per phone app, instead of a single shared one.
+- Switching the phone connection off now stops everything in the background.
+- Tapping the phone's status notification opens the app.
+- The phone's clipboard page stays smooth with a long history.
+- Stricter pairing: guesses are limited, and malformed logins are refused.
+- No frozen media player left behind after quitting the desktop app.
+
+Install 1.1.7 on **both** the phone and the computer to get separate media
+players; with an older version on either side you get a single one. The full list
+is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Interface Showcase
 
@@ -118,7 +136,7 @@ will not run headless.
 | File transfer | Two-way, any folder | Browse/search the phone, download, and send files to it |
 | Clipboard | Two-way | Two-way, with no tap on the phone |
 | Notifications | App name only (text is a placeholder) | Real text, dismissible from the desktop |
-| Media control | — | Phone appears as an MPRIS player |
+| Media control | — | Each phone app appears as its own MPRIS player |
 
 The companion path is a small app on the phone that dials out to this desktop
 over TLS. The phone never opens a listening port.
@@ -130,14 +148,14 @@ Download the pre-built APKs directly onto your phone from the [Latest Release](h
 
 | Package | Direct Download Link | Purpose |
 |---|---|---|
-| **A+ Connect Companion** | [⬇️ Download `A-Plus-Connect-1.1.6-android.apk`](https://github.com/asifahamed-ece/Aplus_Connect/releases/latest/download/A-Plus-Connect-1.1.6-android.apk) | Core companion service for file transfers, notification mirroring, screen mirroring, and media controls. |
-| **A+ Connect Keyboard** | [⬇️ Download `A-Plus-Connect-Keyboard-android.apk`](https://github.com/asifahamed-ece/Aplus_Connect/releases/latest/download/A-Plus-Connect-Keyboard-android.apk) | Patched HeliBoard IME for seamless, background phone ↔ PC clipboard synchronization without tripping banking restrictions. |
-| **A+ Connect Desktop** | [⬇️ Download `A-Plus-Connect-x86_64.AppImage`](https://github.com/asifahamed-ece/Aplus_Connect/releases/latest/download/A-Plus-Connect-1.1.6-x86_64.AppImage) | Standalone desktop AppImage — run on any Linux desktop without building from source. |
+| **A+ Connect Companion** | [⬇️ Download `A-Plus-Connect-1.1.7-android.apk`](https://github.com/asifahamed-ece/Aplus_Connect/releases/latest/download/A-Plus-Connect-1.1.7-android.apk) | Core companion service for file transfers, notification mirroring, screen mirroring, and media controls. |
+| **A+ Connect Keyboard** | [⬇️ Download `A-Plus-Connect-Keyboard-android.apk`](https://github.com/asifahamed-ece/Aplus_Connect/releases/download/v1.1.2/A-Plus-Connect-Keyboard-android.apk) | Patched HeliBoard IME for seamless, background phone ↔ PC clipboard synchronization without tripping banking restrictions. |
+| **A+ Connect Desktop** | [⬇️ Download `A-Plus-Connect-x86_64.AppImage`](https://github.com/asifahamed-ece/Aplus_Connect/releases/latest/download/A-Plus-Connect-1.1.7-x86_64.AppImage) | Standalone desktop AppImage — run on any Linux desktop without building from source. |
 
 #### Setup steps:
 
 1. **Install the Companion APK:**
-   * Download and install `A-Plus-Connect-1.1.6-android.apk` on your phone.
+   * Download and install `A-Plus-Connect-1.1.7-android.apk` on your phone.
    * Open the app and grant **Notification access** (*Settings → Special app access → Notification access*) when prompted so notifications can be mirrored.
    * Grant **All files access** to allow browsing and transferring files.
 
@@ -152,7 +170,7 @@ Download the pre-built APKs directly onto your phone from the [Latest Release](h
      npm start
      ```
    * Or run the standalone AppImage:
-     [⬇️ Download `A-Plus-Connect-1.1.6-x86_64.AppImage`](https://github.com/asifahamed-ece/Aplus_Connect/releases/latest/download/A-Plus-Connect-1.1.6-x86_64.AppImage)
+     [⬇️ Download `A-Plus-Connect-1.1.7-x86_64.AppImage`](https://github.com/asifahamed-ece/Aplus_Connect/releases/latest/download/A-Plus-Connect-1.1.7-x86_64.AppImage)
 
 4. **Pair the devices:**
    * In the mobile app, tap **Connect**.
@@ -181,6 +199,12 @@ bubbles. Notifications that update replace their existing bubble. Clearing the
 app's history is local — it does not clear anything on the phone.
 
 **Clipboard.** Copy on either device and paste on the other. Text only.
+
+**Media.** Play something on the phone and it appears in your desktop's media
+widget as "*app* - *phone*", one entry per app. From a terminal, `playerctl -l`
+lists them as `aplusconnect.<app>`, and `playerctl -p aplusconnect play-pause`
+controls one of them without naming the app. An app's player goes away when the app
+stops playback for good or the phone disconnects.
 
 **Mirroring.** Use the ADB connection for a mirror you can interact with; the
 companion path gives a view-only stream.
@@ -231,7 +255,9 @@ A+ Connect/
 │   ├── companion-cert.js       Certificates and pinning
 │   ├── companion-handshake.js  Pairing handshake
 │   ├── mirror.js               Companion view-only mirror
-│   ├── mpris.js                Media player over D-Bus
+│   ├── mpris.js                Media players over D-Bus, one per phone app
+│   ├── session-bus.js          D-Bus connection child processes don't inherit
+│   ├── pairing-window.js       When a pairing code may be used
 │   ├── h264.js                 Video decode helpers
 │   └── preview-cache.js        Cached previews, keyed by hash
 ├── src/
@@ -309,7 +335,8 @@ clipboard access to the default keyboard and nothing else.
 Contributions are welcome — bug reports, device reports, documentation fixes,
 and code. Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) (setup, the four-layer
 wiring pattern, and what verification is actually available), and note that the
-desktop app has no test runner or CI: changes are verified by running the app.
+desktop app has no test framework: `npm test` runs a set of check scripts, CI
+runs them on every pull request, and the rest is verified by running the app.
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). Security problems go
 through [`SECURITY.md`](SECURITY.md), never a public issue. Release history is

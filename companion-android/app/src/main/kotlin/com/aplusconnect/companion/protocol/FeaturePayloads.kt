@@ -88,6 +88,7 @@ object FeaturePayloads {
         art: String? = null,
         artCleared: Boolean = false,
         idle: Boolean = false,
+        perApp: Boolean = false,
     ): JSONObject {
         val payload = JSONObject()
             .put("type", Protocol.TYPE_MEDIA_STATE)
@@ -115,8 +116,16 @@ object FeaturePayloads {
         // state did not carry one": without the difference the computer
         // blanks artwork that is still correct.
         if (artCleared) payload.put("artCleared", true)
+        // Every app is reported, so this one gets a player of its own.
+        if (perApp) payload.put("perApp", true)
         return payload
     }
+
+    /** One app is done playing. The others keep their players. */
+    fun mediaOff(pkg: String, side: String = "phone"): JSONObject = JSONObject()
+        .put("type", Protocol.TYPE_MEDIA_OFF)
+        .put("pkg", pkg)
+        .put("side", side)
 
     fun fileList(path: String, entries: List<FileEntry>): JSONObject = JSONObject()
         .put("type", Protocol.TYPE_FILE_LIST)

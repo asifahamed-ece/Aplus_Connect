@@ -42,7 +42,6 @@ contextBridge.exposeInMainWorld('api', {
 
   // Companion
   getCompanionInfo: () => ipcRenderer.invoke('companion:getInfo'),
-  setCompanionCode: (code) => ipcRenderer.invoke('companion:setCode', code),
   startCompanion: (port) => ipcRenderer.invoke('companion:start', port),
   stopCompanion: () => ipcRenderer.invoke('companion:stop'),
 
@@ -50,7 +49,11 @@ contextBridge.exposeInMainWorld('api', {
   // phone is told why, so it keeps looking for it instead of giving up.
   getCompanionEnabled: () => ipcRenderer.invoke('companion:getEnabled'),
   setCompanionEnabled: (enabled) => ipcRenderer.invoke('companion:setEnabled', enabled === true),
-  getCompanionQr: () => ipcRenderer.invoke('companion:qr'),
+
+  // A pairing code exists only between these two calls, and the code arrives
+  // through onCompanionPairingCode.
+  openPairing: () => ipcRenderer.invoke('companion:openPairing'),
+  closePairing: () => ipcRenderer.invoke('companion:closePairing'),
   sendFileToPhone: (filePath) => ipcRenderer.invoke('companion:sendFile', filePath),
   pickAndSendFileToPhone: () => ipcRenderer.invoke('companion:pickAndSendFile'),
   setCompanionDestinationDir: (dir) => ipcRenderer.invoke('companion:setDestinationDir', dir),
@@ -110,5 +113,6 @@ contextBridge.exposeInMainWorld('api', {
   onCompanionEnabled: (callback) => ipcRenderer.on('event:companion-enabled', (_, data) => callback(data)),
   onCompanionPaired: (callback) => ipcRenderer.on('event:companion-paired', (_, data) => callback(data)),
   onCompanionDisconnected: (callback) => ipcRenderer.on('event:companion-disconnected', (_, data) => callback(data)),
-  onCompanionPairingCode: (callback) => ipcRenderer.on('event:companion-pairing-code', (_, data) => callback(data))
+  onCompanionPairingCode: (callback) => ipcRenderer.on('event:companion-pairing-code', (_, data) => callback(data)),
+  onCompanionPairingState: (callback) => ipcRenderer.on('event:companion-pairing-state', (_, data) => callback(data))
 });

@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * The phone as an MPRIS player.
+ * The phone's media apps as MPRIS players, one player per app.
  *
  * Desktop shells - Caelestia/Quickshell, Waybar, GNOME, KDE - and `playerctl`
  * all speak MPRIS. Publishing the phone's media session as one is what makes
@@ -9,8 +9,8 @@
  * which is exactly how KDE Connect does it. The app deliberately has no
  * "now playing" panel of its own.
  *
- * Commands are forwarded to the phone as `media-command` messages, and the
- * phone applies them to the session it had when it produced the state.
+ * Commands are forwarded to the phone as `media-command` messages naming the
+ * app they are for, so pausing one app can never pause another.
  */
 
 const { EventEmitter } = require('events');
@@ -20,6 +20,7 @@ const os = require('os');
 const path = require('path');
 const { isDeepStrictEqual } = require('util');
 const dbus = require('dbus-next');
+const { sessionBus } = require('./session-bus');
 
 const { Interface, ACCESS_READ } = dbus.interface;
 const { Variant } = dbus;
@@ -29,6 +30,22 @@ const OBJECT_PATH = '/org/mpris/MediaPlayer2';
 const ROOT_IFACE = 'org.mpris.MediaPlayer2';
 const PLAYER_IFACE = 'org.mpris.MediaPlayer2.Player';
 const TRACK_PATH = '/com/aplusconnect/track/1';
+
+/**
+ * The bus name of one app's player.
+ *
+ * A bus name element allows only letters, digits and underscores, and may not
+ * start with a digit.
+ */
+function busNameFor(pkg) {
+  const element = String(pkg).replace(/[^A-Za-z0-9_]/g, '_').slice(0, 200);
+  return `${BUS_NAME}.${/^[0-9]/.test(element) ? '_' : ''}${element}`;
+}
+
+/** What a shell calls the player: the app, and the phone it runs on. */
+function identityFor(app, deviceName) {
+  return [app, deviceName].filter(Boolean).join(' - ') || 'A+ Connect';
+}
 
 /**
  * The MPRIS metadata dictionary for a phone state.
@@ -107,11 +124,12 @@ class RootInterface extends Interface {
   }
 
   get Identity() {
-    return 'A+ Connect';
+    return this.service.identity;
   }
 
   get DesktopEntry() {
-    return 'aplusconnect';
+    // The installed a-plus-connect.desktop, which is where a shell finds the icon.
+    return 'a-plus-connect';
   }
 
   get CanQuit() {
@@ -354,9 +372,15 @@ function sameValue(a, b) {
   return isDeepStrictEqual(a, b);
 }
 
+/** One player on the session bus. */
 class MprisService extends EventEmitter {
-  constructor() {
+  constructor({ busName = BUS_NAME, identity = 'A+ Connect' } = {}) {
     super();
+    this.busName = busName;
+    this.identity = identity;
+    this.stopped = false;
+    // Whether the bus has answered, which is when it is safe to hang up on it.
+    this.answered = false;
     this.bus = null;
     this.player = null;
     this.state = null;
@@ -369,10 +393,14 @@ class MprisService extends EventEmitter {
     this.started = false;
   }
 
+  connect() {
+    return sessionBus();
+  }
+
   async start() {
-    if (this.started) return;
+    if (this.started || this.stopped) return;
     try {
-      this.bus = dbus.sessionBus();
+      this.bus = this.connect();
       this.bus.on('error', (err) => console.error('[mpris] bus error:', err.message));
 
       const root = new RootInterface(this);
@@ -380,15 +408,23 @@ class MprisService extends EventEmitter {
       this.bus.export(OBJECT_PATH, root);
       this.bus.export(OBJECT_PATH, this.player);
 
-      const reply = await this.bus.requestName(BUS_NAME, 0);
+      const reply = await this.bus.requestName(this.busName, 0);
+      this.answered = true;
+      if (this.stopped) {
+        // Withdrawn while the bus was still answering: see stop().
+        this.disconnect();
+        return;
+      }
       if (!canPublish(reply)) {
-        console.log(`[mpris] could not own ${BUS_NAME} (request returned ${reply})`);
+        console.log(`[mpris] could not own ${this.busName} (request returned ${reply})`);
         return;
       }
       this.started = true;
       if (reply === 2)
-        console.log(`[mpris] queued for ${BUS_NAME}; will publish once the old owner exits`);
-      else console.log(`[mpris] publishing the phone as ${BUS_NAME}`);
+        console.log(`[mpris] queued for ${this.busName}; will publish once the old owner exits`);
+      else console.log(`[mpris] publishing ${this.identity} as ${this.busName}`);
+      // Whatever arrived while the name was being requested.
+      this.publishChanged();
     } catch (e) {
       // A desktop with no session bus simply does not get the player.
       console.error('[mpris] could not publish the player:', e.message);
@@ -463,14 +499,28 @@ class MprisService extends EventEmitter {
     this.publishChanged();
   }
 
+  /**
+   * Takes the player off the bus for good; its name goes with the connection.
+   *
+   * Never before the bus has answered: ending a socket that is still connecting
+   * crashes the whole process inside the native module, not just this player.
+   * start() hangs up instead, as soon as the answer is there.
+   */
   stop() {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.started = false;
+    this.player = null;
+    if (this.answered) this.disconnect();
+  }
+
+  disconnect() {
     try {
-      if (this.started && this.bus) this.bus.unexport(OBJECT_PATH);
+      if (this.bus) this.bus.disconnect();
     } catch (e) {
       console.error('[mpris] could not withdraw the player:', e.message);
     }
-    this.started = false;
-    this.player = null;
+    this.bus = null;
   }
 
   /** Sends a command to the phone, through the companion channel. */
@@ -513,8 +563,78 @@ class MprisService extends EventEmitter {
   }
 }
 
+/** The player of a phone that reports only one app at a time. */
+const SINGLE = '';
+
+/**
+ * Every media app of the phone, each as a player of its own.
+ *
+ * MPRIS puts every player at the same object path, so two players cannot share
+ * a bus connection: each one brings its own.
+ *
+ * An older phone app follows one session at a time and never says that an app
+ * is gone, only that nothing plays. Its states carry no `perApp`, and they all
+ * go to a single player, as they always did.
+ */
+class MprisPlayers extends EventEmitter {
+  constructor({ createPlayer = (options) => new MprisService(options) } = {}) {
+    super();
+    this.createPlayer = createPlayer;
+    this.players = new Map();
+  }
+
+  /** Takes a state from the phone, and adds the player if it is a new one. */
+  update(state, deviceName = '') {
+    if (!state) return;
+    const key = state.perApp ? state.pkg : SINGLE;
+    if (state.idle) {
+      this.remove(key);
+      return;
+    }
+    // One phone speaks one way or the other: what the other way left is stale.
+    for (const other of [...this.players.keys()]) {
+      if ((other === SINGLE) !== (key === SINGLE)) this.remove(other);
+    }
+
+    let player = this.players.get(key);
+    if (!player) {
+      player = this.createPlayer(
+        key === SINGLE
+          ? {}
+          : { busName: busNameFor(key), identity: identityFor(state.app || key, deviceName) }
+      );
+      player.on('command', (name, positionMs) => {
+        this.emit('command', name, positionMs, key === SINGLE ? undefined : key);
+      });
+      this.players.set(key, player);
+      // Before it is published, so a shell never sees an empty player.
+      player.update(state);
+      player.start();
+      return;
+    }
+    player.update(state);
+  }
+
+  /** One app is done playing. The others keep their players. */
+  remove(key) {
+    const player = this.players.get(key);
+    if (!player) return;
+    this.players.delete(key);
+    console.log(`[mpris] withdrawing ${player.busName || key}`);
+    player.stop();
+  }
+
+  /** The phone went away, and everything it was playing with it. */
+  clear() {
+    for (const key of [...this.players.keys()]) this.remove(key);
+  }
+}
+
 module.exports = {
+  MprisPlayers,
   MprisService,
+  busNameFor,
+  identityFor,
   toMetadata,
   playbackStatus,
   canPublish,

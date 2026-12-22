@@ -1,6 +1,6 @@
 # A+ Connect — AUR Submission Steps
 
-This document tracks the remaining work to publish **A+ Connect** v1.1.6 to the Arch User Repository. The packaging itself is complete and verified in `aur/`. It is intentionally **not** committed to this repository yet — we will push `aur/` only after an AUR account exists.
+This document tracks the remaining work to publish **A+ Connect** v1.1.7 to the Arch User Repository. The packaging itself is complete and verified in `aur/`. It is intentionally **not** committed to this repository yet — we will push `aur/` only after an AUR account exists.
 
 ## Status (all verified)
 
@@ -62,7 +62,7 @@ makepkg --printsrcinfo > .SRCINFO
 git diff .SRCINFO   # must be empty
 
 git add .
-git commit -m "Initial import v1.1.6"
+git commit -m "Initial import v1.1.7"
 git push
 ```
 

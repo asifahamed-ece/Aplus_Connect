@@ -1381,6 +1381,7 @@ textarea.input { height: auto; min-height: 112px; padding: var(--s-3); resize: v
   animation: rise-in var(--dur-base) var(--ease-enter);
 }
 .pair-reveal-copy { flex: 1; min-width: 200px; }
+.pair-locked .btn-primary { margin-top: var(--s-3); }
 
 /* Clipboard: last-synced preview. */
 .clip-last {

@@ -43,6 +43,7 @@ class VideoClient(
     private val sharedSecret: String,
     private val onClosed: (String) -> Unit,
 ) {
+    @Volatile
     private var socket: Socket? = null
     private var output: OutputStream? = null
     private var input: InputStream? = null
@@ -239,10 +240,13 @@ class VideoClient(
             context.init(null, arrayOf(trust), SecureRandom())
 
             val ssl = context.socketFactory.createSocket() as SSLSocket
+            // Recorded before it connects, so close() can end an attempt that
+            // is still in progress; one that came even earlier is noticed here.
+            socket = ssl
+            if (!running) throw java.io.IOException("closed before connecting")
             ssl.connect(InetSocketAddress(host, port), VIDEO_CONNECT_TIMEOUT_MS)
             ssl.startHandshake()
 
-            socket = ssl
             input = BufferedInputStream(ssl.inputStream)
             output = BufferedOutputStream(ssl.outputStream)
 
@@ -270,6 +274,7 @@ class VideoClient(
                     return
                 }
                 is HandshakeResult.Success -> {
+                    if (!running) return
                     Log.i(TAG, "video socket open to ${result.pcId} on port $port")
                     ready = true
                     readyLatch.countDown()

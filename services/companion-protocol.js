@@ -309,6 +309,7 @@ function buildMediaState(s) {
   if (s.art) state.art = s.art;
   if (s.artCleared) state.artCleared = true;
   if (s.idle) state.idle = true;
+  if (s.perApp) state.perApp = true;
   return state;
 }
 
@@ -336,6 +337,9 @@ function parseMediaState(payload) {
   // "Nothing is playing any more", which is not the same as a paused track:
   // the desktop clears the player rather than leaving the last one on screen.
   if (payload.idle === true) state.idle = true;
+  // The phone reports every app, and says media-off when one is done. Without
+  // this it follows one app at a time.
+  if (payload.perApp === true) state.perApp = true;
   return state;
 }
 
@@ -598,10 +602,12 @@ function computeProof(secret, deviceId, nonce) {
 }
 
 function verifyProof(secret, deviceId, nonce, proof) {
-  if (typeof proof !== 'string' || !proof) return false;
-  const expected = computeProof(secret, deviceId, nonce);
-  if (expected.length !== proof.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(proof, 'utf8'));
+  if (![deviceId, nonce, proof].every((v) => typeof v === 'string' && v)) return false;
+  const expected = Buffer.from(computeProof(secret, deviceId, nonce), 'utf8');
+  const offered = Buffer.from(proof, 'utf8');
+  // Bytes, not characters: timingSafeEqual throws when the buffers differ in
+  // length, and one non-ASCII character is several bytes.
+  return expected.length === offered.length && crypto.timingSafeEqual(expected, offered);
 }
 
 /**

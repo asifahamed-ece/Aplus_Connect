@@ -12,7 +12,8 @@
  * The caller supplies the pieces that differ between them through `host`:
  *
  *   host.pairedDevices        the store, keyed by device id
- *   host.isPairingCodeValid   the live five-minute code
+ *   host.isPairingCodeValid   the code on screen, while pairing is open
+ *   host.wrongPairingCode()   optional, counts a wrong code against the limit
  *   host.savePairedDevices()  persist after a change
  *   host.pcId, host.fingerprint   what goes back in the ack
  *   host.onPaired(device, socket)  the caller's own bookkeeping
@@ -39,10 +40,42 @@ function send(socket, type, payload, id = 'hs') {
   );
 }
 
-/** Refuses the connection: the phone is told why, and the socket is closed. */
+/** How long a refused phone gets to hang up before it is cut off. */
+const REFUSED_LINGER_MS = 2000;
+
+/**
+ * Refuses the connection: the phone is told why, and the socket is closed.
+ *
+ * `refused` tells the reader to drop whatever else arrives, or one connection
+ * could carry any number of guesses. end() rather than destroy(), so that the
+ * reason is flushed; the timer is for a peer that never closes its side.
+ */
 function refuse(socket, reason) {
+  socket.refused = true;
   send(socket, protocol.TYPES.HELLO_ERROR, { reason });
   socket.end();
+  const timer = setTimeout(() => socket.destroy(), REFUSED_LINGER_MS);
+  if (timer.unref) timer.unref();
+}
+
+/** The value when it is a string, else ''. */
+function text(value) {
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * Whether this hello may create a pairing.
+ *
+ * Without a secret to store there is nothing to pair, whatever the code says,
+ * so the code is not even looked at. That matters: a phone this computer has
+ * forgotten keeps redialling with an old code and no secret, and must not use
+ * up the attempts of the phone the user is trying to pair.
+ */
+function mayPair(host, payload, allowPairing) {
+  if (!allowPairing || !text(payload.secret)) return false;
+  if (host.isPairingCodeValid(payload.code)) return true;
+  if (payload.code && typeof host.wrongPairingCode === 'function') host.wrongPairingCode();
+  return false;
 }
 
 /**
@@ -58,14 +91,16 @@ function handleHello(host, socket, message, options = {}) {
     if (typeof host.logLine === 'function') host.logLine(text);
   };
 
-  const deviceId = message.payload.deviceId;
-  const deviceName = message.payload.deviceName || 'Phone';
-  if (!deviceId) {
+  // Everything here was typed by a stranger: a field that is not a string is
+  // treated as missing, because even printing one can throw.
+  const deviceId = text(message.payload.deviceId);
+  const deviceName = text(message.payload.deviceName) || 'Phone';
+  if (!deviceId || deviceId === '__proto__') {
     refuse(socket, protocol.REASONS.BAD_FINGERPRINT);
     return false;
   }
 
-  const paired = host.pairedDevices[deviceId];
+  const paired = Object.hasOwn(host.pairedDevices, deviceId) && host.pairedDevices[deviceId];
 
   if (paired) {
     const secret = paired.secret ? Buffer.from(paired.secret, 'base64') : null;
@@ -80,9 +115,8 @@ function handleHello(host, socket, message, options = {}) {
     }
 
     // A phone that lost its secret - or one paired before the secret existed -
-    // can pair again inside the same five-minute window the first pairing uses.
-    const canRePair =
-      allowPairing && host.isPairingCodeValid(message.payload.code) && message.payload.secret;
+    // can pair again while the user has pairing open, like a new one.
+    const canRePair = mayPair(host, message.payload, allowPairing);
     if (!canRePair) {
       console.log(
         `[companion] refusing ${deviceName} (${deviceId}): no valid proof of possession`
@@ -103,7 +137,7 @@ function handleHello(host, socket, message, options = {}) {
   }
 
   // A device nobody has seen before.
-  const canPair = allowPairing && host.isPairingCodeValid(message.payload.code) && message.payload.secret;
+  const canPair = mayPair(host, message.payload, allowPairing);
   if (!canPair) {
     console.log(
       `[companion] refusing connection from ${socket.clientIp}: not paired, and pairing is ` +
@@ -135,7 +169,7 @@ function remember(host, deviceId, deviceName, secret) {
     deviceId,
     deviceName,
     pairedAt: Date.now(),
-    secret: String(secret),
+    secret,
   };
   if (typeof host.savePairedDevices === 'function' && host.savePairedDevices() === false) {
     if (previous) host.pairedDevices[deviceId] = previous;

@@ -42,6 +42,18 @@
         android:maxSdkVersion="29" />
 
     <!--
+        Names and icons of other apps, for the media players and notifications
+        shown on the computer. Since Android 11 an app only sees the ones it
+        declares; without this a player is called by its package name.
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <!--
         The shipping app.
 
         It deliberately registers NO accessibility service: Android blocks

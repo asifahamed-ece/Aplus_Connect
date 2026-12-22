@@ -257,6 +257,11 @@
                 </div>
               </div>
               <div class="pair-reveal" id="companion-qr-card" hidden>
+                <div class="pair-locked" role="alert" hidden>
+                  <div class="row-title">Too many wrong codes were tried</div>
+                  <div class="row-sub">The code was cancelled to keep your computer safe. If it wasn't you, someone else on this network may be trying to pair.</div>
+                  <button class="btn-primary btn-sm" data-new-pairing-code>Get a new code</button>
+                </div>
                 <img id="companion-qr" class="qr-tile in-card" alt="Pairing QR code" />
                 <div class="pair-reveal-copy">
                   <div class="row-title">Point the phone's camera at this code</div>
@@ -656,7 +661,12 @@
             <span class="step-num">3</span>
             <div>
               <p>Point the camera at this code. The phone pairs itself.</p>
-              <div class="pair-qr">
+              <div class="pair-qr" id="pair-qr">
+                <div class="pair-locked" role="alert" hidden>
+                  <div class="row-title">Too many wrong codes were tried</div>
+                  <div class="row-sub">The code was cancelled to keep your computer safe. If it wasn't you, someone else on this network may be trying to pair.</div>
+                  <button class="btn-primary btn-sm" data-new-pairing-code>Get a new code</button>
+                </div>
                 <img id="pair-qr-image" class="qr-tile" alt="Pairing QR code" />
                 <div>
                   <div class="pair-code-label">Or type the code on the phone:</div>

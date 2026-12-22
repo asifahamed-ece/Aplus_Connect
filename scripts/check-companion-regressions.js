@@ -30,7 +30,7 @@ function tmpSettingsFile(tag) {
 
 async function testPairingInfoRefreshesStaleCode() {
   const c = new CompanionService({ pcId: 't', pcName: 'T', settingsFile: tmpSettingsFile('pair').file, pairedDevicesFile: tmpSettingsFile('pair2').devicesFile });
-  const old = c.pairingCode;
+  const old = c.openPairing();
   c.pairingCodeExpiresAt = Date.now() - 1000; // expired
   const info = c.pairingInfo();
   assert.notStrictEqual(info.code, old, 'pairingInfo must rotate an expired code');
@@ -40,7 +40,7 @@ async function testPairingInfoRefreshesStaleCode() {
 
 async function testGetInfoRefreshesStaleCode() {
   const c = new CompanionService({ pcId: 't', pcName: 'T', settingsFile: tmpSettingsFile('gi').file, pairedDevicesFile: tmpSettingsFile('gi2').devicesFile });
-  const old = c.pairingCode;
+  const old = c.openPairing();
   c.pairingCodeExpiresAt = Date.now() - 1000;
   const info = c.getInfo();
   assert.notStrictEqual(info.code, old, 'getInfo must rotate an expired code');
@@ -49,7 +49,7 @@ async function testGetInfoRefreshesStaleCode() {
 
 async function testGraceWindowIsTwoMinutes() {
   const c = new CompanionService({ pcId: 't', pcName: 'T', settingsFile: tmpSettingsFile('gr').file, pairedDevicesFile: tmpSettingsFile('gr2').devicesFile });
-  const oldCode = c.pairingCode;
+  const oldCode = c.openPairing();
   c.pairingCodeExpiresAt = Date.now() + 10000; // 10s left, inside refresh threshold
   const before = Date.now();
   c.ensureValidPairingCode(false);

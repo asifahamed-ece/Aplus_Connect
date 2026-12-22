@@ -44,6 +44,13 @@ class ShareReceiver : AppCompatActivity() {
             return
         }
 
+        val blocked = CompanionService.blockedReason(this)
+        if (blocked != null) {
+            Toast.makeText(applicationContext, "A+ Connect: $blocked", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
         // No paired phone is connected right now. Say so instead of letting
         // the transfer fail with "Not connected to PC".
         if (!CompanionService.Status.isConnected) {

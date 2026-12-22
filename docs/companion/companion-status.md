@@ -1,6 +1,6 @@
 A+ CONNECT — COMPANION STATUS
 Reno 14 (CPH2737, ColorOS, Android 16) · Linux desktop
-Current as of the 1.1.6 release
+Current as of the 1.1.7 release
 
 ====================================================================
 WHAT THIS IS
@@ -57,18 +57,26 @@ DONE - WORKING TODAY
    Desktop: services/notifications.js + services/companion.js
             + src/format.js (the wording), scripts/check-notification-time.js
 
-3. THE PHONE AS AN MPRIS PLAYER
-   The phone appears in the desktop shell as a real media player, the
-   way KDE Connect does it. Caelestia, Waybar and playerctl all see
-   it. Cover art, title, artist, album, live position, working
+3. THE PHONE'S APPS AS MPRIS PLAYERS
+   Every media app on the phone appears in the desktop shell as a real
+   media player of its own ("Spotify - OPPO Reno 14"), the way KDE
+   Connect does it. Caelestia, Waybar and playerctl all see them.
+   Cover art, title, artist, album, live position, working
    play/pause/next/previous/seek. Lyrics are fetched by the shell
    itself, once the metadata is real.
-   Which session is followed: one that is PLAYING beats one that is
-   merely paused, whatever order the system lists them in. A player
-   that starts playing after the connection is picked up within about
-   two seconds without restarting the app - the system only announces
-   *new* sessions, and an in-app YouTube video changes its own state
-   without changing the set.
+   Which apps: every one with a session in use, paused ones included.
+   Only what plays sends its position each second; a paused app sends
+   nothing until it changes. An app that ends its session, or has no
+   track for three seconds, sends `media-off` and its player goes.
+   A command names its app, so it never lands on another one.
+   Older versions: the desktop asks for this with `perApp` in
+   `media-state-request`, and the phone marks its states the same way.
+   If either side does not, there is one player that follows one app: a
+   session that is PLAYING beats one that is merely paused.
+   A player that starts playing after the connection is picked up within
+   about two seconds without restarting the app - the system only
+   announces *new* sessions, and an in-app YouTube video changes its own
+   state without changing the set.
    When playback ends the computer is told, and the shell's panel goes
    away instead of keeping the last track for ever.
    Artwork: bitmap keys, content URIs and MediaDescription icons are
@@ -77,8 +85,9 @@ DONE - WORKING TODAY
    is not an empty box. A player's own placeholder art is a real
    bitmap as far as this is concerned, so it wins - ColourOS's music
    player hands over its own orange note for untagged files.
-   Desktop: services/mpris.js  (org.mpris.MediaPlayer2.aplusconnect)
-   Phone:   service/MediaSessionBridge.kt
+   Desktop: services/mpris.js, one bus connection per player
+            (org.mpris.MediaPlayer2.aplusconnect.com_spotify_music)
+   Phone:   service/MediaSessionBridge.kt, service/MediaPolicy.kt
 
 4. PROTOCOL VERSION 2
    4-byte length, 1-byte kind (0 = JSON, 1 = binary), payload. The

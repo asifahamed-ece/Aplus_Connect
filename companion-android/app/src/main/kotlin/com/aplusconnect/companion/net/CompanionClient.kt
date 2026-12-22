@@ -41,13 +41,18 @@ class CompanionClient(
     private val onReady: () -> Unit,
     private val onClosed: (String) -> Unit,
     private val onClipboardReceived: (String) -> Unit = {},
-    private val onSecretCreated: (String) -> Unit = {},
+    /** Whether [sharedSecret] is new to the computer, and sent to pair with. */
+    private val offerSecret: Boolean = false,
+    /** The computer accepted the secret it was offered. */
+    private val onSecretAccepted: () -> Unit = {},
     private val onFileStart: (id: String, name: String, size: Long, mime: String) -> Unit = { _, _, _, _ -> },
     private val onFileChunk: (id: String, index: Int, bytes: ByteArray) -> Unit = { _, _, _ -> },
     private val onFileDone: (id: String) -> Unit = { },
     private val onNotificationAction: (id: String, action: String) -> Unit = { _, _ -> },
-    private val onMediaCommand: (command: String, positionMs: Long?) -> Unit = { _, _ -> },
-    private val onMediaStateRequest: () -> Unit = {},
+    /** pkg is the app it is for; an older computer names none. */
+    private val onMediaCommand: (command: String, positionMs: Long?, pkg: String?) -> Unit = { _, _, _ -> },
+    /** perApp: whether the computer can show a player for every app. */
+    private val onMediaStateRequest: (perApp: Boolean) -> Unit = {},
     private val onFileListRequest: (path: String) -> Unit = { },
     private val onFileSendRequest: (path: String, requestId: String) -> Unit = { _, _ -> },
     private val onFileSearchRequest: (query: String, fresh: Boolean) -> Unit = { _, _ -> },
@@ -57,6 +62,7 @@ class CompanionClient(
     private val onFileCancel: (id: String) -> Unit = { },
     private val onFileAck: (id: String, received: Long, status: String, reason: String) -> Unit = { _, _, _, _ -> },
 ) {
+    @Volatile
     private var socket: Socket? = null
     private var input: InputStream? = null
     private var output: OutputStream? = null
@@ -120,6 +126,8 @@ class CompanionClient(
         socket = null
         input = null
         output = null
+        // It sleeps for ten seconds at a time; there is nothing left to watch.
+        watchdog?.let { if (it !== Thread.currentThread()) it.interrupt() }
     }
 
     /**
@@ -345,10 +353,14 @@ class CompanionClient(
 
             val factory: SSLSocketFactory = context.socketFactory
             val ssl = factory.createSocket() as SSLSocket
+            // Recorded before it connects, so close() can end an attempt that
+            // is still in progress. A close() that came even earlier found no
+            // socket, and is noticed here.
+            socket = ssl
+            if (!running) throw java.io.IOException("closed before connecting")
             ssl.connect(java.net.InetSocketAddress(host, port), 8000)
             ssl.startHandshake()
 
-            socket = ssl
             input = BufferedInputStream(ssl.inputStream)
             output = BufferedOutputStream(ssl.outputStream)
 
@@ -360,28 +372,20 @@ class CompanionClient(
             // The computer is told whether the clipboard can actually sync:
             // only the default keyboard may read the clipboard in the
             // background, so the desktop can say so instead of looking broken.
-            val hello = if (sharedSecret.isEmpty()) {
-                val secret = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
-                onSecretCreated(java.util.Base64.getEncoder().encodeToString(secret))
-                Handshake.buildHello(
-                    deviceId = deviceId,
-                    deviceName = deviceName,
-                    code = code,
-                    nonce = nonce,
-                    secret = secret,
-                    clipboardAccess = clipboardAccess,
-                )
-            } else {
-                val secretBytes = java.util.Base64.getDecoder().decode(sharedSecret)
-                Handshake.buildHello(
-                    deviceId = deviceId,
-                    deviceName = deviceName,
-                    code = code,
-                    nonce = nonce,
-                    proof = Handshake.proofFor(secretBytes, deviceId, nonce),
-                    clipboardAccess = clipboardAccess,
-                )
-            }
+            //
+            // The proof goes along with a new secret too. If the computer
+            // accepted the pairing on an earlier attempt whose answer was
+            // lost, the code is used up, and the proof is what it recognises.
+            val secretBytes = java.util.Base64.getDecoder().decode(sharedSecret)
+            val hello = Handshake.buildHello(
+                deviceId = deviceId,
+                deviceName = deviceName,
+                code = code,
+                nonce = nonce,
+                secret = if (offerSecret) secretBytes else null,
+                proof = Handshake.proofFor(secretBytes, deviceId, nonce),
+                clipboardAccess = clipboardAccess,
+            )
             val stream = output!!
             stream.write(FrameCodec.encode(hello))
             stream.flush()
@@ -391,11 +395,16 @@ class CompanionClient(
             when (val result = Handshake.verifyHelloAck(reply, pairing, expectedNonce = nonce)) {
                 is HandshakeResult.Failed -> {
                     Log.w(TAG, "pairing refused: ${result.reason}")
-                    reason = "pairing refused: ${result.reason}"
+                    reason = "$REASON_REFUSED: ${result.reason}"
                     return
                 }
                 is HandshakeResult.Success -> {
+                    if (!running) {
+                        reason = "closed"
+                        return
+                    }
                     Log.i(TAG, "paired with ${result.pcId}")
+                    if (offerSecret) onSecretAccepted()
                     onPaired(result.pcId, result.fingerprint, result.pcName)
                     ready = true
                     onReady()
@@ -589,6 +598,7 @@ class CompanionClient(
                             } else {
                                 null
                             },
+                            message.payload.optString("pkg").ifEmpty { null },
                         )
                     } catch (e: Exception) {
                         // A player that refuses a command must not cost us the
@@ -600,7 +610,7 @@ class CompanionClient(
 
                 if (message.type == Protocol.TYPE_MEDIA_STATE_REQUEST) {
                     try {
-                        onMediaStateRequest()
+                        onMediaStateRequest(message.payload.optBoolean("perApp"))
                     } catch (e: Exception) {
                         Log.w(TAG, "the media-state request failed: ${e.message}")
                     }
@@ -638,6 +648,9 @@ class CompanionClient(
          * the user to press Reconnect.
          */
         const val REASON_DORMANT = "the computer is switched off"
+
+        /** How a close reason starts when the computer answered the hello with no. */
+        const val REASON_REFUSED = "pairing refused"
 
         private const val WATCHDOG_INTERVAL_MS = 10_000L
         private const val PEER_TIMEOUT_MS = 75_000L
