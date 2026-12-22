@@ -28,7 +28,7 @@
   },
   "build": {
     "appId": "com.aplusconnect.desktop",
-    "productName": "A+ Connect",
+    "productName": "A-Plus-Connect",
     "artifactName": "A-Plus-Connect-${version}-${arch}.${ext}",
     "directories": {
       "output": "dist",
@@ -51,7 +51,12 @@
         "AppImage"
       ],
       "category": "Utility",
-      "icon": "assets/icon.png"
+      "icon": "assets/icon.png",
+      "desktop": {
+        "entry": {
+          "Name": "A+ Connect"
+        }
+      }
     }
   },
   "keywords": [
