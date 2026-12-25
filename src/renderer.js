@@ -1040,7 +1040,8 @@ function describeMirror(mirror) {
 
 /* ---------- Files ---------- */
 
-function transferRow(t) {
+/** What a transfer row shows, worked out once so a row can be built or patched. */
+function transferView(t) {
   const active = t.status === 'active';
   // The companion path reports bytes as they arrive; ADB pushes do not, so
   // those keep the indeterminate bar.
@@ -1055,9 +1056,25 @@ function transferRow(t) {
         : `${formatBytes(t.size)} · ${toPhone ? 'sending…' : 'receiving…'}`
       : `Didn't ${toPhone ? 'send' : 'arrive'}${t.error ? ` · ${t.error}` : ''}`;
   const canRetry = t.status === 'failed' && toPhone && Boolean(t.localFilePath);
+  return { active, pct, toPhone, meta, canRetry };
+}
+
+/**
+ * The parts of a row that change its markup. While the signature is the same
+ * only the progress text and bar move, so the row's buttons stay the same DOM
+ * elements: a click needs the button to still be there when the mouse comes
+ * up, and a row rebuilt on every progress event never let it.
+ */
+function transferSig(t) {
+  const v = transferView(t);
+  return [t.status, v.pct !== null, v.canRetry, t.filename, t.type].join('|');
+}
+
+function transferRow(t) {
+  const { active, pct, toPhone, meta, canRetry } = transferView(t);
 
   return `
-    <div class="transfer ${escapeHtml(t.status || '')}" data-id="${escapeHtml(t.id)}">
+    <div class="transfer ${escapeHtml(t.status || '')}" data-id="${escapeHtml(t.id)}" data-sig="${escapeHtml(transferSig(t))}">
       <div class="transfer-icon">${icon(t.status === 'failed' ? 'alert' : toPhone ? 'upload' : 'download')}</div>
       <div class="transfer-body">
         <div class="transfer-name">${escapeHtml(t.filename || 'File')}</div>
@@ -1074,6 +1091,52 @@ function transferRow(t) {
     </div>`;
 }
 
+/**
+ * Brings the list in line with `items` touching as little as possible: a row
+ * whose markup would not change only has its progress text and bar updated.
+ */
+function syncTransferList(list, items) {
+  const existing = new Map();
+  for (const el of Array.from(list.children)) existing.set(el.dataset.id, el);
+
+  const wanted = new Set(items.map((t) => String(t.id)));
+  for (const [id, el] of existing) {
+    if (!wanted.has(id)) {
+      el.remove();
+      existing.delete(id);
+    }
+  }
+
+  let previous = null;
+  for (const t of items) {
+    const id = String(t.id);
+    let el = existing.get(id);
+
+    if (el && el.dataset.sig === transferSig(t)) {
+      const { pct, meta } = transferView(t);
+      const metaEl = el.querySelector('.transfer-meta');
+      if (metaEl && metaEl.textContent !== meta) metaEl.textContent = meta;
+      const bar = el.querySelector('.bar.is-determinate');
+      if (bar && pct !== null) {
+        bar.setAttribute('aria-valuenow', String(pct));
+        const fill = bar.firstElementChild;
+        if (fill) fill.style.width = `${pct}%`;
+      }
+    } else {
+      const holder = document.createElement('template');
+      holder.innerHTML = transferRow(t).trim();
+      const fresh = holder.content.firstElementChild;
+      if (el) el.replaceWith(fresh);
+      el = fresh;
+    }
+
+    // Keep the order without moving rows that are already in place.
+    const expectedNext = previous ? previous.nextElementSibling : list.firstElementChild;
+    if (el !== expectedNext) list.insertBefore(el, expectedNext);
+    previous = el;
+  }
+}
+
 /** The Files page lists only live transfers; finished ones are in History. */
 function renderTransfers() {
   const list = $('transfer-list');
@@ -1082,7 +1145,7 @@ function renderTransfers() {
 
   const section = $('transfers-section');
   if (section) section.hidden = items.length === 0;
-  if (list) list.innerHTML = items.map(transferRow).join('');
+  if (list) syncTransferList(list, items);
 
   $('btn-cancel-all').hidden = activeCount === 0;
 

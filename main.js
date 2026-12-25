@@ -1,3 +1,14 @@
+// Node 23+ (so Electron 44) removed util.isError, and the dbus-next dependency
+// still ships a usocket that calls it - the desktop-notification path then
+// throws "util.isError is not a function". Restoring it is harmless.
+const util = require('util');
+if (typeof util.isError !== 'function') {
+  util.isError = (arg) =>
+    (util.types && typeof util.types.isNativeError === 'function' && util.types.isNativeError(arg)) ||
+    arg instanceof Error ||
+    Object.prototype.toString.call(arg) === '[object Error]';
+}
+
 const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, nativeImage, shell } = require('electron');
 
 // Linux desktops match a window to its launcher entry (and so its icon) by
@@ -49,6 +60,23 @@ const mpris = new MprisService();
 
 // Connect companion to clipboard sync
 clipboardSync.setCompanion(companion);
+
+// A tray app that lives for days should not stop on an Electron error dialog
+// because one background task threw. The error is logged in full and the user
+// sees a short toast; a second one within five seconds is only logged.
+let lastCrashToastAt = 0;
+function reportStrayError(kind, err) {
+  console.error(`[main] ${kind}:`, err);
+  const now = Date.now();
+  if (now - lastCrashToastAt < 5000) return;
+  lastCrashToastAt = now;
+  sendToRenderer('event:toast', {
+    message: `Something went wrong in the background: ${err && err.message ? err.message : err}`,
+    kind: 'err',
+  });
+}
+process.on('uncaughtException', (err) => reportStrayError('uncaught exception', err));
+process.on('unhandledRejection', (err) => reportStrayError('unhandled rejection', err));
 
 // The renderer can reload or be destroyed while a backend event is in flight;
 // sending at that moment throws "Render frame was disposed". Route every

@@ -38,6 +38,9 @@ const PEER_TIMEOUT_MS = 75 * 1000;
  */
 const FILE_LIST_TIMEOUT_MS = 10 * 1000;
 
+/** The most often a transfer reports progress to the window. */
+const PROGRESS_INTERVAL_MS = 150;
+
 /**
  * How long the desktop waits for a search.
  *
@@ -195,6 +198,14 @@ class CompanionService extends EventEmitter {
 
     /** Outgoing sends, by transfer id: { cancelled, acked, socket, ... }. */
     this.outgoing = new Map();
+
+    /**
+     * Sends to the phone run one at a time. The phone keeps a single incoming
+     * file, so a second one started while the first is running is refused
+     * ("already receiving another file"). Dropping three files at once must
+     * deliver three files, not one and two errors.
+     */
+    this.sendChain = Promise.resolve();
 
     this.loadSettings();
     this.loadPairedDevices();
@@ -487,8 +498,11 @@ class CompanionService extends EventEmitter {
         }
       }
       if (socket.activeTransfers) {
-        for (const t of socket.activeTransfers.values()) {
-          try { t.stream.destroy(); } catch {}
+        // A link that dropped mid-file leaves a partial file; removing it here
+        // is what stops half a download sitting in Downloads looking finished.
+        for (const t of Array.from(socket.activeTransfers.values())) {
+          this.dropIncoming(socket, t);
+          this.emit('file-transfer-error', { id: t.id, name: t.name, error: 'the phone disconnected' });
         }
         socket.activeTransfers.clear();
       }
@@ -737,6 +751,11 @@ class CompanionService extends EventEmitter {
     }
 
     const stream = fs.createWriteStream(targetPath);
+    // A write stream with no 'error' listener turns any disk problem (full
+    // disk, a folder that vanished, no permission) into an uncaught exception
+    // in the main process - the "JavaScript error" dialog. Handled here, it is
+    // a failed transfer with a reason.
+    stream.on('error', (err) => this.failIncoming(socket, id, err));
     if (!socket.activeTransfers) socket.activeTransfers = new Map();
     socket.activeTransfers.set(id, {
       id,
@@ -771,12 +790,19 @@ class CompanionService extends EventEmitter {
       transfer.stream.write(buffer);
       transfer.contentHash?.update(buffer);
       transfer.received += buffer.length;
-      this.emit('file-transfer-progress', {
-        id,
-        received: transfer.received,
-        total: transfer.size,
-        progress: transfer.size > 0 ? transfer.received / transfer.size : 0,
-      });
+      // One event per 128 KB chunk is dozens of window updates a second. The
+      // row's Cancel button was being rebuilt faster than a click can land, so
+      // an incoming file could not be cancelled. Report at a human pace.
+      const now = Date.now();
+      if (now - (transfer.lastProgressAt || 0) >= PROGRESS_INTERVAL_MS) {
+        transfer.lastProgressAt = now;
+        this.emit('file-transfer-progress', {
+          id,
+          received: transfer.received,
+          total: transfer.size,
+          progress: transfer.size > 0 ? transfer.received / transfer.size : 0,
+        });
+      }
     } catch (e) {
       console.error(`[companion] error writing file chunk for ${id}:`, e.message);
     }
@@ -1034,7 +1060,9 @@ class CompanionService extends EventEmitter {
     };
     this.outgoing.set(transferId, send);
     this.emit('file-send-start', { id: transferId, name, path: filePath, size: stat.size });
-    this.streamFile(send).catch((e) => this.finishSend(send, 'failed', e.message));
+    this.sendChain = this.sendChain
+      .then(() => (send.cancelled || send.finished ? undefined : this.streamFile(send)))
+      .catch((e) => this.finishSend(send, 'failed', e.message));
     return transferId;
   }
 
@@ -1083,7 +1111,17 @@ class CompanionService extends EventEmitter {
     const writeAll = async (frame) => {
       for (const socket of send.sockets) {
         if (socket.destroyed) throw new Error('the phone disconnected');
-        if (!socket.write(frame)) await new Promise((r) => socket.once('drain', r));
+        if (!socket.write(frame)) {
+          await new Promise((resolve) => {
+            const done = () => {
+              socket.removeListener('drain', done);
+              socket.removeListener('close', done);
+              resolve();
+            };
+            socket.once('drain', done);
+            socket.once('close', done);
+          });
+        }
       }
     };
 
@@ -1175,6 +1213,9 @@ class CompanionService extends EventEmitter {
       this.emitSendProgress(send);
       this.finishSend(send, 'sent');
     } else if (payload.status === 'failed') {
+      // Without this the loop kept pushing the whole file at a phone that had
+      // already refused it.
+      send.cancelled = true;
       this.finishSend(send, 'failed', payload.reason || 'the phone could not save the file');
     }
     this.wakeSend(send);
@@ -1198,8 +1239,35 @@ class CompanionService extends EventEmitter {
   dropIncoming(socket, transfer) {
     socket.activeTransfers?.delete(transfer.id);
     transfer.cancelled = true;
-    try { transfer.stream.destroy(); } catch {}
-    fs.promises.unlink(transfer.targetPath).catch(() => {});
+    // The file is removed once the stream has really closed. Removing it
+    // straight away races the stream's own open(): a cancel that arrives just
+    // after the file starts would delete nothing, then the stream would create
+    // the file, leaving an orphan behind.
+    const remove = () => fs.promises.unlink(transfer.targetPath).catch(() => {});
+    try {
+      if (transfer.stream.closed) {
+        remove();
+      } else {
+        transfer.stream.once('close', remove);
+        transfer.stream.destroy();
+      }
+    } catch {
+      remove();
+    }
+  }
+
+  /** The receive stream hit an error: fail the transfer instead of crashing. */
+  failIncoming(socket, id, err) {
+    const transfer = socket.activeTransfers?.get(id);
+    if (!transfer) return; // already cancelled - the error is just the teardown
+    console.error(`[companion] could not write ${transfer.name}: ${err.message}`);
+    this.writeCancel(socket, id);
+    this.dropIncoming(socket, transfer);
+    this.emit('file-transfer-error', {
+      id,
+      name: transfer.name,
+      error: `this computer could not save it (${err.code || err.message})`,
+    });
   }
 
   sendClipboard(text) {

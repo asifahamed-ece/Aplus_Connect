@@ -217,6 +217,12 @@ class IncomingFile(private val tempFolder: File) {
             return false
         }
         return try {
+            // The folder lives in the app's cache and does not exist on a
+            // fresh install (or after the cache is cleared). Creating it here,
+            // at the moment it is needed, means no caller has to remember to.
+            if (!tempFolder.isDirectory && !tempFolder.mkdirs() && !tempFolder.isDirectory) {
+                throw java.io.IOException("could not create ${tempFolder.absolutePath}")
+            }
             val temp = File(tempFolder, "incoming-$id.part")
             if (temp.exists()) temp.delete()
             currentId = id

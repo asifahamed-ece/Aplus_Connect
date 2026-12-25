@@ -252,7 +252,7 @@ class CompanionService : Service() {
     override fun onCreate() {
         super.onCreate()
         settings = CompanionSettings(this)
-        incomingFile = IncomingFile(java.io.File(cacheDir, "incoming"))
+        incomingFile = IncomingFile(java.io.File(cacheDir, "incoming").also { it.mkdirs() })
         destination = DownloadDestination(this)
         fileHistory = FileHistory(this)
         fileBrowser = PhoneFileBrowser(this)
@@ -409,7 +409,14 @@ class CompanionService : Service() {
                     thisClient?.sendFileAck(id, 0, "progress")
                     showTransferNotification(id)
                 } else {
-                    thisClient?.sendFileAck(id, 0, "failed", "the phone is already receiving another file")
+                    // start() fails for two different reasons; naming the wrong
+                    // one sends the user hunting for a transfer that is not there.
+                    val reason = if (incomingFile.activeId != null) {
+                        "the phone is already receiving another file"
+                    } else {
+                        "the phone could not open a place to put the file"
+                    }
+                    thisClient?.sendFileAck(id, 0, "failed", reason)
                 }
             },
             onFileChunk = { id, _, bytes ->
@@ -522,6 +529,10 @@ class CompanionService : Service() {
                 if (client === thisClient) {
                     Log.i(TAG, "disconnected: $reason")
                     stopDeviceInfoTimer()
+                    // A link that dropped mid-file leaves a half-written
+                    // transfer behind; without this the next file is refused
+                    // as "already receiving" until the service restarts.
+                    incomingFile.reset()
                     // Clearing the slot is what lets the reconnect loop (and
                     // the Reconnect button) actually connect again: connect()
                     // refuses to run while a client is still recorded.
