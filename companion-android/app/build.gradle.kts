@@ -63,5 +63,5 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // The org.json in android.jar is a stub that throws in local unit tests;
     // the real implementation has to be on the test classpath.
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.json:json:20261213")
 }
